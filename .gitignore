@@ -1,0 +1,21 @@
+# Build trees (CMakePresets.json puts them under build/)
+/build/
+/out/
+/cmake-build-*/
+
+# Editors
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Never commit game files or local test output
+DarkSoulsII.exe
+*.dmp
+kindred.log
+kindred.prev.log
+launcher.log
+fingerprint-cache.bin
+
+# Local agent settings
+.claude/settings.local.json
