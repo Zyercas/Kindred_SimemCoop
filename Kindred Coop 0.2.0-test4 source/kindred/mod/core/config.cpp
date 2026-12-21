@@ -105,6 +105,16 @@ IniResult ParseIni(const std::string& text) {
     return r;
 }
 
+bool IsValidSaveExtension(const std::string& ext) {
+    if (ext.size() < 2 || ext.size() > 8) return false;
+    for (char c : ext) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!ok) return false;
+    }
+    const std::string l = ToLowerAscii(ext);
+    return l != "sl2" && l != "co2";
+}
+
 namespace {
 struct KeyDef { const char* name; int vk; };
 const KeyDef kKeys[] = {
@@ -181,6 +191,16 @@ public:
             if (e.key == "require_same_content") B(c.compat.requireSameContent, true);
             else if (e.key == "extra_content_paths") ExtraPaths(e);
             else Unknown(e);
+        } else if (e.section == "save") {
+            if (e.key == "extension") {
+                std::string v = Trim(e.value);
+                if (!v.empty() && v[0] == '.') v.erase(0, 1);  // tolerate ".kc2"
+                if (IsValidSaveExtension(v)) c.save.extension = ToLowerAscii(v);
+                else {
+                    c.save.extension = "kc2";
+                    Warn(e.line, "save extension '" + e.value + "' is invalid (2-8 letters/digits, not sl2 or co2); using kc2");
+                }
+            } else Unknown(e);
         } else if (e.section == "log") {
             if (e.key == "level") {
                 const std::string v = ToLowerAscii(e.value);

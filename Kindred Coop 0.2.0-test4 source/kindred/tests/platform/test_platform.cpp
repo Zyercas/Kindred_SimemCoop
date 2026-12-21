@@ -505,6 +505,24 @@ TEST(Symbols_UnsupportedBuildResolvesNothing) {
     CHECK(!game::ResolveAll("symtest", {game::Sym::NetHolder}));
 }
 
+TEST(Symbols_TableSignaturesAreWellFormed) {
+    // Every table AOB parses; RipGlobal displacement/next-instruction offsets fit inside it (a typo here would
+    // make the symbol fail only in game). The GameManager global is the public 1.0.3 AOB, rva 0x16148F0.
+    for (size_t i = 0; i < static_cast<size_t>(game::Sym::Count); ++i) {
+        const game::SymbolDef& d = game::Def(static_cast<game::Sym>(i));
+        if (d.check != game::Check::Signature && d.check != game::Check::RipGlobal) continue;
+        sigscan::Pattern pat;
+        CHECK(d.pattern != nullptr && pat.Parse(d.pattern));
+        if (d.check == game::Check::RipGlobal) {
+            CHECK(d.dispOffset >= 0 && d.insnEnd >= d.dispOffset + 4);
+            CHECK(static_cast<size_t>(d.insnEnd) <= pat.Size());
+        }
+    }
+    const game::SymbolDef& gm = game::Def(game::Sym::GameManager);
+    CHECK(gm.check == game::Check::RipGlobal && gm.rva == 0x16148F0 && gm.dispOffset == 3 && gm.insnEnd == 7);
+    CHECK(game::Def(game::Sym::EventFlagSet).rva == 0x4750B0 && game::Def(game::Sym::EventFlagGet).rva == 0x474230);
+}
+
 TEST(Symbols_FunctionStartCheck) {
     const uintptr_t base = Base();
     char why[256];

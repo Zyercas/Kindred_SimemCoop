@@ -29,6 +29,10 @@ constexpr char kSigGuestEndRequest[] =
 // leave_session_job: bytes 6..12 are `mov rax, [rip+disp32]` loading the net manager holder.
 constexpr char kSigLeaveSessionJob[] = "40 53 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 8B D9 48 85 C0 74 15 48 8B 08";
 
+// GameManagerImp global (public DS2S-META / Bob Edition table for 1.0.3): `mov rax, [rip+disp32]` (disp at +3,
+// next instruction at +7), documented as *(exe+0x16148F0). Cross-checked against that rva by VerifyRipGlobal.
+constexpr char kSigGameManager[] = "48 8B 05 ?? ?? ?? ?? 48 8B 58 38 48 85 DB 74 ?? F6";
+
 // Second, independent pattern for the same global (public DS2S-META table for SotFS 1.0.3):
 // `mov rcx, [rip+disp32]` (disp at +3, next instruction at +7), documented as *(exe+0x1616CF8).
 struct RipAlt {
@@ -78,6 +82,14 @@ constexpr SymbolDef kDefs[] = {
     {Sym::VtLobbyEnter,      "VtLobbyEnter",      0x11B0F90, Check::Vtable,        nullptr, 0, 0},
     {Sym::VtJoinCtrl,        "VtJoinCtrl",        0x10D7BD8, Check::Vtable,        ".?AVNetSummonJoinMultiplayCtrl@@", 0, 0},
     {Sym::VtAcceptCtrl,      "VtAcceptCtrl",      0x10D7998, Check::Vtable,        ".?AVNetSummonAcceptMultiplayCtrl@@", 0, 0},
+    // World state (public RE, not yet verified on this build). The AOB only exists for the GameManager global;
+    // the functions are checked as .pdata function starts only -> verify in game (observer logs their callers).
+    {Sym::GameManager,       "GameManager",       0x16148F0, Check::RipGlobal,     kSigGameManager, 3, 7},
+    {Sym::EventFlagSet,      "EventFlagSet",      0x4750B0,  Check::FunctionStart, nullptr, 0, 0},
+    {Sym::EventFlagGet,      "EventFlagGet",      0x474230,  Check::FunctionStart, nullptr, 0, 0},
+    {Sym::SendEveryoneHome,  "SendEveryoneHome",  0x2C9220,  Check::FunctionStart, nullptr, 0, 0},
+    {Sym::PhantomReturnAfterBoss, "PhantomReturnAfterBoss", 0x191BB0, Check::FunctionStart, nullptr, 0, 0},
+    {Sym::WorldResetOnRest,  "WorldResetOnRest",  0x17FD70,  Check::FunctionStart, nullptr, 0, 0},
 };
 // clang-format on
 

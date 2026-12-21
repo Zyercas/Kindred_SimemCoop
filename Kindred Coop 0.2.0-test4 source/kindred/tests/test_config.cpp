@@ -175,3 +175,23 @@ TEST(rules_decode_strict) {
     CHECK(DecodeRules(v, d));
     CHECK(d == want);
 }
+
+TEST(config_save_extension) {
+    using namespace kindred::core;
+    CHECK(ParseConfig("").config.save.extension == "kc2");
+    auto ok = [](const char* v) { return ParseConfig(std::string("[save]\nextension = ") + v + "\n"); };
+    CHECK(ok("kc2sof").config.save.extension == "kc2sof");
+    CHECK(ok("kc2sof").warnings.empty());
+    CHECK(ok("KC2SOF").config.save.extension == "kc2sof");  // canonical lower case
+    CHECK(ok(".abc").config.save.extension == "abc");       // leading dot tolerated
+    CHECK(ok("ab").config.save.extension == "ab");
+    CHECK(ok("abcdefgh").config.save.extension == "abcdefgh");
+    for (const char* bad : {"a", "abcdefghi", "sl2", "SL2", "co2", "Co2", "k c2", "kc-2", "kc2.", "k\xC3\xA9", "\"\""}) {
+        auto r = ok(bad);
+        CHECK(r.config.save.extension == "kc2");
+        CHECK(!r.warnings.empty());
+    }
+    CHECK(ParseConfig("[save]\nextension =\n").config.save.extension == "kc2");
+    CHECK(!ParseConfig("[save]\nbogus = 1\n").warnings.empty());
+    CHECK(IsValidSaveExtension("kc2") && !IsValidSaveExtension("sl2") && !IsValidSaveExtension("Co2"));
+}

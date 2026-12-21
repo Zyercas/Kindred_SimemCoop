@@ -15,6 +15,7 @@ namespace kindred::save {
 namespace {
 
 std::mutex g_mutex;
+std::wstring g_coopExt = kCoopExt;  // set once in Install, before the hooks are enabled
 std::set<std::wstring> g_logged;  // log each redirected path once
 
 enum class Mapped { Unchanged, Redirected, Failed };
@@ -26,7 +27,7 @@ Mapped Map(LPCWSTR in, std::wstring& storage, LPCWSTR& out) {
     out = in;
     if (!in) return Mapped::Unchanged;
     try {
-        if (!rules::RewriteSavePath(in, kVanillaExt, kCoopExt, storage)) return Mapped::Unchanged;
+        if (!rules::RewriteSavePath(in, kVanillaExt, g_coopExt, storage)) return Mapped::Unchanged;
         out = storage.c_str();
         try {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -137,10 +138,19 @@ BOOL WINAPI hkCopyFileExW(LPCWSTR a, LPCWSTR b, LPPROGRESS_ROUTINE r, LPVOID d, 
 
 class SaveRedirect final : public features::Feature {
 public:
+    explicit SaveRedirect(std::wstring ext) : ext_(std::move(ext)) {}
+
     const char* Name() const override { return kFeatureName; }
     bool Critical() const override { return true; }
 
     bool Install() override {
+        // Critical feature: a bad extension closes the game instead of risking the vanilla save.
+        std::wstring probe;
+        if (ext_.size() < 3 || ext_[0] != L'.' || !RewriteSavePath(L"x.sl2", ext_, probe)) {
+            KLOG_ERROR("save: invalid co-op extension '%s'", log::Utf8(ext_).c_str());
+            return false;
+        }
+        g_coopExt = ext_;
         using hooks::HookExportT;
         // kernelbase holds the real implementations, so hooking there also covers the A-variants and the
         // kernel32 wrappers that call into it. kernel32 is the fallback for older Windows.
@@ -158,10 +168,18 @@ public:
         return ok;
     }
     // No Shutdown: the redirect must stay active until the process is gone (the game saves while exiting).
+
+private:
+    static bool RewriteSavePath(const std::wstring& in, const std::wstring& to, std::wstring& out) {
+        return rules::RewriteSavePath(in, kVanillaExt, to, out);
+    }
+    std::wstring ext_;
 };
 
 }  // namespace
 
-std::unique_ptr<features::Feature> MakeSaveRedirect() { return std::make_unique<SaveRedirect>(); }
+std::unique_ptr<features::Feature> MakeSaveRedirect(const std::wstring& coopExt) {
+    return std::make_unique<SaveRedirect>(coopExt);
+}
 
 }  // namespace kindred::save

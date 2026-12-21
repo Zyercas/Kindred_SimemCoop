@@ -2,6 +2,7 @@
 // Critical feature: if it can't be installed the game is closed.
 #pragma once
 #include <memory>
+#include <string>
 
 #include "features/feature.h"
 
@@ -11,6 +12,8 @@ inline constexpr wchar_t kVanillaExt[] = L".sl2";
 inline constexpr wchar_t kCoopExt[] = L".kc2";
 inline constexpr char kFeatureName[] = "save_redirect";
 
-std::unique_ptr<features::Feature> MakeSaveRedirect();
+// `coopExt` is the co-op save extension with its dot, e.g. L".kc2" (config [save] extension). Vanilla (.sl2)
+// and Seamless (.co2) extensions are refused by the rewrite rule.
+std::unique_ptr<features::Feature> MakeSaveRedirect(const std::wstring& coopExt);
 
 }  // namespace kindred::save

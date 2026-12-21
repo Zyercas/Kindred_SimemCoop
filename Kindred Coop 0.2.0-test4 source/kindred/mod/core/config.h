@@ -34,6 +34,10 @@ int VirtualKeyFromName(const std::string& name);
 // Canonical spelling ("f9" -> "F9"), or "" if unknown.
 std::string CanonicalKeyName(const std::string& name);
 
+// True if `ext` (no dot) is a usable co-op save extension: 2..8 ASCII letters/digits, and not "sl2" (vanilla) or
+// "co2" (DS2 Seamless Co-op), case-insensitive.
+bool IsValidSaveExtension(const std::string& ext);
+
 enum class LogLevel { Debug, Info, Warn, Error };
 
 struct Config {
@@ -65,6 +69,12 @@ struct Config {
         bool requireSameContent = true;
         std::vector<std::string> extraContentPaths;  // relative to the Game folder, validated (no absolute, no "..")
     } compat;
+
+    // Save file extension of the co-op profile (without the dot, lower-case). Keeps Kindred characters apart from
+    // vanilla (.sl2) and Seamless Co-op (.co2) ones; use another value (e.g. "kc2sof") for a Seeker of Fire profile.
+    struct Save {
+        std::string extension = "kc2";
+    } save;
 
     struct Log { LogLevel level = LogLevel::Info; } log;
     struct Debug { bool observers = true; } debug;

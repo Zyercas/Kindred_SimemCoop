@@ -45,6 +45,13 @@ enum class Sym : uint16_t {
     VtLobbyEnter,
     VtJoinCtrl,
     VtAcceptCtrl,
+    // World state and co-op rules (public RE for 1.0.3, docs/re-map.md "Public RE"; verify in game)
+    GameManager,          // global: GameManagerImp* (exe+0x16148F0)
+    EventFlagSet,         // (mgr, id, value) no MP checks (exe+0x4750B0)
+    EventFlagGet,         // (mgr, id) (exe+0x474230)
+    SendEveryoneHome,     // (mgr, reason): guest "everyone go home" (exe+0x2C9220)
+    PhantomReturnAfterBoss,  // (exe+0x191BB0)
+    WorldResetOnRest,     // (exe+0x17FD70)
     Count
 };
 

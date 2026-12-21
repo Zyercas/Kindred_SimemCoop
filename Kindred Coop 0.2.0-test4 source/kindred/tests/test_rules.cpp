@@ -41,3 +41,13 @@ TEST(RulesHosts) {
     CHECK(!rules::HostIsUnder("", d));
 }
 
+
+TEST(RulesRefuseVanillaTargets) {
+    const std::wstring p = L"C:\\x\\DS2SOFS0000.sl2";
+    CHECK(Rewrite(p, L".sl2", L".sl2") == L"<unchanged>");
+    CHECK(Rewrite(p, L".sl2", L".SL2") == L"<unchanged>");
+    CHECK(Rewrite(p, L".sl2", L".co2") == L"<unchanged>");   // Seamless Co-op
+    CHECK(Rewrite(p, L".sl2", L"co2") == L"<unchanged>");
+    CHECK(Rewrite(p, L".sl2", L"") == L"<unchanged>");
+    CHECK(Rewrite(p, L".sl2", L".kc2sof") == L"C:\\x\\DS2SOFS0000.kc2sof");
+}

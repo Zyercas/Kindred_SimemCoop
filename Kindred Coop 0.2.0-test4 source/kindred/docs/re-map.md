@@ -13,6 +13,10 @@ Addresses are `exe+RVA` (image base `0x140000000`).
 
 Confidence: **confirmed** = decompiled and the behaviour matches; **located** = class and vtable known, behaviour still to read.
 
+Nothing in this file is trusted blindly at runtime: `game/symbols.cpp` verifies every address Kindred uses on first use
+(signature, `.pdata` function start, RTTI vtable name or RIP-relative global) and logs `symbol <Name>: verified (...)`
+or `FAILED`. A symbol that doesn't verify is simply off, and so is the feature that needs it.
+
 ## Sessions
 
 | What | Where | Confidence |
@@ -67,7 +71,7 @@ that pass each code.
 | Death handling (`ChrDeadActionCtrl`) | vtable `exe+0x10BF308` | located |
 | `PlayerCtrl` | vtable `exe+0x10E4BB8` | located |
 | `GameManagerImp` | vtable `exe+0x10C4C68`, constructor `exe+0x1C03C0` | located |
-| Most-used global (2,591 functions); likely the game manager singleton, unconfirmed | `exe+0x16148F0` | located |
+| `GameManagerImp` global (most-used global, 2,591 functions); public AOB agrees, see "Public RE" | `exe+0x16148F0` | located; verified at runtime as `Sym::GameManager` |
 | Arena duel sequence builder (not co-op; uses `GoDuelField`, `WaitDuelEnd`, `ReturnMyWorld`) | `exe+0x2B4940` | confirmed |
 
 ## Signatures
@@ -201,6 +205,101 @@ normal co-op summon, the guest factory's last argument, and the host controller'
   FromSoftware's servers.
 - Still to find: summon spawn, the meaning of each end-reason code, event flag get/set, bonfire rest,
   param lookup.
+
+## Public RE (not yet verified on this build)
+
+From community tables for 1.0.3 (DS2S-META, Bob Edition's Cheat Table, SoulSplitter, Restezzz/Seamless-DarkSouls2 notes)
+and the Steamworks SDK headers. Nothing below was checked against this exe by us except where a symbol says so.
+Everything is read through `guard::`, plausibility-checked, and logged (`game/world.cpp`, `features/observer.cpp`).
+
+**Build**: `SizeOfImage` of 1.0.3 is `0x1D76000` (1.0.2 is `0x20B6000`).
+
+**Globals (AOB, RIP-relative)**
+
+| What | AOB | Result |
+|---|---|---|
+| `GameManagerImp*` (`Sym::GameManager`) | `48 8B 05 ?? ?? ?? ?? 48 8B 58 38 48 85 DB 74 ?? F6` (disp at +3, length 7) | `exe+0x16148F0`; verification requires the AOB to load exactly that global |
+| NetSessionManager holder (`Sym::NetHolder`) | `48 8B 0D ?? ?? ?? ?? 48 85 C9 74 ?? 48 8B 49 18 E8` | `exe+0x1616CF8` (already confirmed in game) |
+| Load state | `48 89 05 ?? ?? ?? ?? B0 01 48 83 C4 28` | loading when `[ptr]+0x11C == 1` (not used) |
+
+**Object chains** (`[x]` = read pointer at x; "holder" = the value of the `NetHolder` global)
+
+| What | Chain | Values |
+|---|---|---|
+| Game state | `GMImp+0x24AC` (int) | 30 in game, 10 main menu |
+| Loading flag | `[[GMImp+0x80]+0x8]+0xBB4` | 0 / 1 |
+| Player phantom id | `[[GMImp+0xD0]+0xB0]+0x3C` (byte); team type at `+0x3D` | 0 host, 1 white, ... |
+| Player HP / name | `[GMImp+0xD0]+0x168` / `[GMImp+0xA8]+0x114` (wchar) | not used |
+| Connection type | `[holder+0x38]+0x8` | 0 offline, 1 online, >1 in a multiplayer session |
+| Current map | `[[holder+0x20]+0x5B8]+0xC` (u32) | `(AA<<24)\|(BB<<16)\|(CC<<8)\|DD` for `mAA_BB_CC_DD` (inferred); `MapManager = [GMImp+0x38]` |
+| Bonfire | `EventManager = [GMImp+0x70]`: last set bonfire area `+0x164`, last bonfire `+0x16C` (u16), `WarpManager = [EM+0x70]` | not used |
+
+**Event flags.** Manager is `[[GMImp+0x70]+0x20]`. Reading is a version-independent data walk (`worldmath` in `game/world.h`):
+`cat = id / 10000`; bucket slot at `mgr + 0x20 + 8 * ((cat * 0x89) % 31)` holds a node list; a node is
+`{+0 u8* bits, +8 u32 byteCount, +0xC u32 cat, +0x10 next}`; the flag is bit `1 << (7 - ((id % 10000) & 7))` of byte
+`(id % 10000) >> 3`. Example: id 1234567 is category 123, byte 570, mask `0x01`.
+
+| Function | RVA | Notes |
+|---|---|---|
+| Set (`Sym::EventFlagSet`) | `exe+0x4750B0` `(mgr, id, value)` | no multiplayer checks; notifies listeners |
+| Set, session-gated (not a symbol) | `exe+0x474A60` | also sends the flag over the game's own network |
+| Get (`Sym::EventFlagGet`) | `exe+0x474230` | |
+| `EventConditionNet_IsHost` | `exe+0x46FDC0` | |
+
+**Co-op rules functions** (function starts only, no AOBs public; hooked passively by the observer)
+
+| Function | RVA |
+|---|---|
+| Guest "everyone go home" `(mgr, reason)` (`Sym::SendEveryoneHome`) | `exe+0x2C9220` |
+| Phantom return after boss (`Sym::PhantomReturnAfterBoss`) | `exe+0x191BB0` |
+| World reset on rest (`Sym::WorldResetOnRest`) | `exe+0x17FD70` |
+
+**Steam interfaces.** The game's `steam_api64.dll` is SDK 1.31 (PE timestamp `0x53FF9834`, no flat API) or 1.32 (`0x54C7D7F3`).
+Request exact versions and check the returned vtables point into `steamclient64.dll`: `SteamMatchMaking009`,
+`SteamNetworking005`, `SteamUtils007`, `SteamUser017`, `SteamFriends015`. `ISteamClient017` slots: 5 GetISteamUser,
+8 GetISteamFriends, 9 GetISteamUtils, 10 GetISteamMatchmaking, 12 GetISteamGenericInterface, 16 GetISteamNetworking.
+Matchmaking009 slots: 4 RequestLobbyList, 5 AddRequestLobbyListStringFilter, 12 GetLobbyByIndex, 13 CreateLobby, 14 JoinLobby,
+15 LeaveLobby, 17 GetNumLobbyMembers, 19 GetLobbyData, 20 SetLobbyData, 28 RequestLobbyData, 34 SetLobbyJoinable, 35 GetLobbyOwner.
+Networking005: 0 SendP2PPacket, 1 IsP2PPacketAvailable, 2 ReadP2PPacket, 3 AcceptP2PSessionWithUser, 5 CloseP2PChannelWithUser.
+Utils007: 11 IsAPICallCompleted, 13 GetAPICallResult. No overloaded virtuals. A `CSteamID` return comes back through a hidden
+pointer in RDX; arguments pass as `uint64`.
+
+**Callback ABI** (Win64, pack 8): `CCallbackBase` is `{vptr@0, u8 flags@8, int callbackId@0xC}`; the MSVC vtable order is
+`[0] Run(void*, bool, SteamAPICall_t)`, `[1] Run(void*)`, `[2] GetCallbackSizeBytes()`. Build the vtable by hand (MinGW
+orders overloads differently), register with `SteamAPI_RegisterCallback(obj, id)`, unregister before unloading. IDs: LobbyEnter
+504, LobbyDataUpdate 505, LobbyChatUpdate 506, LobbyMatchList 510, LobbyCreated 513, GameLobbyJoinRequested 333,
+P2PSessionRequest 1202, P2PSessionConnectFail 1203.
+
+**P2P channel rules.** `ReadP2PPacket` on channel N only returns channel-N packets; `IsP2PPacketAvailable` doesn't consume.
+Reliable up to 1 MB, unreliable up to 1200 bytes. Accept a session only in answer to `P2PSessionRequest_t`. Never call
+`CloseP2PSessionWithUser` for the game's peers (it closes every channel): close only Kindred's own channel. Kindred uses a high
+channel number; which channels the game uses is **verify in game**.
+
+## Verify in game: checklist for the next test
+
+Read `Game\kindred\kindred.log` after one hosting attempt and one joining attempt.
+
+1. **Symbols** (one line each, the first time they are used): `symbol GameManager: verified (global at rva 0x16148f0, loaded by primary code)`.
+   Any `symbol <Name>: FAILED: ...` line says why (wrong rva, ambiguous AOB, not a function start). Expect also `EventFlagSet`,
+   `EventFlagGet`, `SendEveryoneHome`, `PhantomReturnAfterBoss`, `WorldResetOnRest` as `verified (function start ...)`. A function-start
+   check is weak: confirm by the observer lines below showing sensible callers and values.
+2. **Observer install**: `observer: N hook(s) installed, M unavailable` and `observer: no hook for <Name>` for any that were skipped.
+3. **Observer events** (format `<module>+0x<offset>` is the caller's return address, subtract the exe base to get an RVA):
+   - `observer: GuestEndRequest reason=<n> ctrl_state=<n> ctrl=join (#k) from DarkSoulsII.exe+0x...` : every code the guest end path gets;
+     fill in the meaning of each reason by the situation (boss kill, host death, own death, leaving).
+   - `observer: LeaveSession (#k) from ...` and `observer: SendEveryoneHome reason=<n> (#k) from ...`
+   - `observer: PhantomReturnAfterBoss (#k) from ...` after killing a boss as a guest or host.
+   - `observer: EventFlagSet id=<n> value=<0|1> from ...`: boss kill, bonfire lit, door opened should each produce one. At most 200
+     lines a minute; `EventFlagSet: N lines suppressed ...` lines summarise the rest.
+4. **World lines** (one per change, every 500 ms at most): `world: map m10_04_00_00 state 30 loading 0 phantom 0 conn 1 (changed: map)`.
+   Check: state 10 at the main menu and 30 in game; `map` follows the area you're in and `?` means that chain didn't read;
+   `phantom` is 0 for the host and non-zero for a summoned guest; `conn` goes above 1 in a session. A `?` in a column
+   means that accessor's offsets are wrong on this build (nothing else is affected).
+5. **Event flag read**: not logged yet; `world::ReadEventFlag` is ready for the next step and should be checked against an
+   `EventFlagSet` id seen above.
+6. **Session state lines** from the session feature (`session: ...`): host/join/leave transitions, and that a peer's `GuestEndRequest`
+   reason in the observer line matches what the session layer reported.
+7. **Save**: `save: ...DS2SOFS0000.sl2 -> ...DS2SOFS0000.<ext>` with the extension from `[save] extension` (default `kc2`).
 
 ## Tools
 

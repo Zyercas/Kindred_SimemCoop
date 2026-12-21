@@ -15,7 +15,12 @@ S Lower(S s) {
 
 bool RewriteSavePath(const std::wstring& in, const std::wstring& fromExt, const std::wstring& toExt,
                      std::wstring& out) {
-    if (in.empty() || fromExt.empty()) return false;
+    if (in.empty() || fromExt.empty() || toExt.empty()) return false;
+    // Defense in depth: never map onto a vanilla (.sl2) or Seamless Co-op (.co2) save, whatever the caller says.
+    {
+        const std::wstring to = Lower(toExt);
+        if (to == L".sl2" || to == L"sl2" || to == L".co2" || to == L"co2") return false;
+    }
 
     size_t nameStart = in.find_last_of(L"\\/");
     nameStart = (nameStart == std::wstring::npos) ? 0 : nameStart + 1;
