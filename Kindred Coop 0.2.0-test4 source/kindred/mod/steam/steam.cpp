@@ -1,4 +1,4 @@
-#include "steam.h"
+#include "steam/steam.h"
 
 #include <windows.h>
 

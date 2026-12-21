@@ -1,29 +1,17 @@
 // Unit tests for the save path rule and the server match. Runs on any OS.
-#include <cstdio>
 #include <string>
 
-#include "rules.h"
+#include "check.h"
+#include "core/rules.h"
 
 using namespace kindred;
-
-static int g_failures = 0;
-static int g_checks = 0;
-
-#define CHECK(cond)                                                     \
-    do {                                                                \
-        ++g_checks;                                                     \
-        if (!(cond)) {                                                  \
-            ++g_failures;                                               \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
-        }                                                               \
-    } while (0)
 
 static std::wstring Rewrite(const std::wstring& in, const std::wstring& from = L".sl2", const std::wstring& to = L".kc2") {
     std::wstring out;
     return rules::RewriteSavePath(in, from, to, out) ? out : L"<unchanged>";
 }
 
-static void TestSavePaths() {
+TEST(RulesSavePaths) {
     const std::wstring dir = L"C:\\Users\\me\\AppData\\Roaming\\DarkSoulsII\\0110000100000000\\";
     CHECK(Rewrite(dir + L"DS2SOFS0000.sl2") == dir + L"DS2SOFS0000.kc2");
     CHECK(Rewrite(dir + L"DS2SOFS0000.SL2") == dir + L"DS2SOFS0000.kc2");         // case-insensitive
@@ -42,7 +30,7 @@ static void TestSavePaths() {
     CHECK(Rewrite(L"") == L"<unchanged>");
 }
 
-static void TestHosts() {
+TEST(RulesHosts) {
     const std::string d = "fromsoftware-game.net";
     CHECK(rules::HostIsUnder("fromsoftware-game.net", d));
     CHECK(rules::HostIsUnder("login.fromsoftware-game.net", d));
@@ -53,9 +41,3 @@ static void TestHosts() {
     CHECK(!rules::HostIsUnder("", d));
 }
 
-int main() {
-    TestSavePaths();
-    TestHosts();
-    std::printf("%d checks, %d failed\n", g_checks, g_failures);
-    return g_failures == 0 ? 0 : 1;
-}

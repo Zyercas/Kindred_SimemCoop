@@ -21,19 +21,24 @@ target_include_directories(minhook PUBLIC third_party/minhook/include)
 
 set(KINDRED_DEFS UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0601)
 
+# --- Source layers (see docs/architecture.md). Globs, so new files need no CMake edit (re-run cmake). ---
+#   mod/core      pure C++17, no Windows headers: unit-tested on any OS
+#   mod/platform  Windows plumbing: hooks, log, guarded memory access, signature scan, crash reports
+#   mod/game      DarkSoulsII.exe 1.03 symbols and structure layout
+#   mod/steam     Steam interfaces through the game's own steam_api64.dll
+#   mod/features  what the mod does: save redirect, server block, mod compatibility, sessions, ...
+file(GLOB KINDRED_CORE_SOURCES CONFIGURE_DEPENDS mod/core/*.cpp)
+file(GLOB KINDRED_DLL_SOURCES CONFIGURE_DEPENDS
+  mod/*.cpp mod/platform/*.cpp mod/game/*.cpp mod/steam/*.cpp mod/features/*.cpp)
+
+# Pure logic, shared by the DLL and the unit tests.
+add_library(kindred_core STATIC ${KINDRED_CORE_SOURCES})
+target_include_directories(kindred_core PUBLIC mod)
+
 # --- kindred.dll: runs inside the game ---
-add_library(kindred SHARED
-  mod/dllmain.cpp
-  mod/game.cpp
-  mod/hooks.cpp
-  mod/log.cpp
-  mod/net_block.cpp
-  mod/rules.cpp
-  mod/save_redirect.cpp
-  mod/session.cpp
-  mod/steam.cpp)
+add_library(kindred SHARED ${KINDRED_DLL_SOURCES})
 target_compile_definitions(kindred PRIVATE ${KINDRED_DEFS})
-target_link_libraries(kindred PRIVATE minhook ws2_32)
+target_link_libraries(kindred PRIVATE kindred_core minhook ws2_32)
 set_target_properties(kindred PROPERTIES PREFIX "" OUTPUT_NAME "kindred")
 
 # --- kindred_launcher.exe ---
@@ -41,7 +46,7 @@ add_executable(kindred_launcher WIN32 launcher/launcher.cpp)
 target_compile_definitions(kindred_launcher PRIVATE ${KINDRED_DEFS})
 
 if(MINGW)
-  target_link_options(kindred PRIVATE -static -static-libgcc -static-libstdc++)
+  target_link_options(kindred PRIVATE -static -static-libgcc -static-libstdc++ -Wl,--exclude-all-symbols)
   target_link_options(kindred_launcher PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 
@@ -49,12 +54,31 @@ endif()
 option(KINDRED_TESTS "Build unit tests and the end-to-end stand-in game" ON)
 if(KINDRED_TESTS)
   enable_testing()
-  add_executable(kindred_tests tests/test_rules.cpp mod/rules.cpp)
-  target_include_directories(kindred_tests PRIVATE mod)
+  file(GLOB KINDRED_TEST_SOURCES CONFIGURE_DEPENDS tests/test_*.cpp)
+  add_executable(kindred_tests ${KINDRED_TEST_SOURCES})
+  target_include_directories(kindred_tests PRIVATE tests)
+  target_link_libraries(kindred_tests PRIVATE kindred_core)
   if(MINGW)
     target_link_options(kindred_tests PRIVATE -static -static-libgcc -static-libstdc++)
   endif()
   add_test(NAME kindred_tests COMMAND kindred_tests)
+
+  # Windows plumbing against the real OS: guard containment of real faults, signature scan, game thread
+  # queue, feature registry, crash dumps (tests/platform/, its own main with child-process modes).
+  # MinGW only for now: the tests plant exact machine code with GCC inline assembly (MSVC x64 has none).
+  if(WIN32 AND MINGW)
+    file(GLOB KINDRED_PLATFORM_TEST_SOURCES CONFIGURE_DEPENDS tests/platform/*.cpp)
+    file(GLOB KINDRED_PLATFORM_SOURCES CONFIGURE_DEPENDS mod/platform/*.cpp mod/game/*.cpp)
+    add_executable(kindred_platform_tests ${KINDRED_PLATFORM_TEST_SOURCES} ${KINDRED_PLATFORM_SOURCES}
+                   mod/features/feature.cpp)
+    target_include_directories(kindred_platform_tests PRIVATE tests mod)
+    target_compile_definitions(kindred_platform_tests PRIVATE ${KINDRED_DEFS})
+    target_link_libraries(kindred_platform_tests PRIVATE minhook)
+    if(MINGW)
+      target_link_options(kindred_platform_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME kindred_platform_tests COMMAND kindred_platform_tests)
+  endif()
 
   # build/e2e/ gets the launcher, the DLL and a stand-in "DarkSoulsII.exe" that writes a save and looks up
   # the official servers. Run e2e\kindred_launcher.exe and read e2e\fake_game_result.txt (see README.md).
