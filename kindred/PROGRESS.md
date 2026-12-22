@@ -1,6 +1,6 @@
 # Kindred Co-op: progress so far
 
-*Last updated 22 December 2026. Current build: 0.3.0-test24 (not run in the game yet).*
+*Last updated 22 December 2026. Current build: 0.3.0-test24 (starts and loads a character in the game; co-op not tested yet).*
 
 Kindred Co-op is an original co-op mod for **Dark Souls II: Scholar of the First Sin** (PC, 64-bit, game
 version 1.03), written from scratch. It runs next to Mod Engine mods such as Seeker of Fire and doesn't touch
@@ -167,6 +167,8 @@ in [docs/re-map.md](docs/re-map.md).
   - The host asks the game's own checks before accepting a guest: a refused guest could close the whole session.
   - The update-list guard also covers the list that worker threads update, and keeps the live objects after a dead one.
   - The heap watch only reports now. Its repair and its watchpoints are gone.
+  - First start in the real game (22 Dec 2026) crashed before the title (`exe+0xAF429B`): the mouse moved over the window
+    before the game had made its mouse object. Such messages are now ignored until it exists.
   - `max_guests` defaults to 3, the game's own limit. 4 or 5 raises that limit.
   - `[test] real_multiplayer_answer = 1` gives scripts the true "multiplayer" answer (default off), to test if the black
     fog really depends on it.

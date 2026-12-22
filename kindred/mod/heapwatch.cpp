@@ -390,6 +390,21 @@ uintptr_t __fastcall hkFreeRecords(uint8_t* list) {
     return oFreeRecords(list);
 }
 
+using InputMessage_t = uintptr_t(__fastcall*)(uint8_t* device, HWND window, UINT msg, WPARAM wparam, LPARAM lparam);
+InputMessage_t oInputMessage;
+
+// Start-up crash of 22 Dec 2026 (exe+0xAF429B): the mouse moved over the new window while the game was still starting.
+uintptr_t __fastcall hkInputMessage(uint8_t* device, HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
+    const bool mouse = msg == WM_NCMOUSEMOVE || (msg >= WM_MOUSEMOVE && msg <= WM_MOUSEWHEEL);
+    if (mouse && !*reinterpret_cast<void* const*>(device + game::kInputMouse)) {
+        static bool logged = false;
+        if (!logged) KLOG_INFO("guard: mouse input ignored until the game has set up its mouse");
+        logged = true;
+        return 0;
+    }
+    return oInputMessage(device, window, msg, wparam, lparam);
+}
+
 }  // namespace
 
 bool Install() {
@@ -405,6 +420,9 @@ bool Install() {
                                reinterpret_cast<void**>(&oUpdateParallel), "entity update lists (workers)") && guard;
     guard = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kFreeEnemyRecords)), reinterpret_cast<void*>(&hkFreeRecords),
                                reinterpret_cast<void**>(&oFreeRecords), "free enemy records") && guard;
+    // Only start-up needs this one, so co-op doesn't depend on it.
+    hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kInputMessage)), reinterpret_cast<void*>(&hkInputMessage),
+                       reinterpret_cast<void**>(&oInputMessage), "input messages");
     if (guard)
         KLOG_INFO("guard: the entity update lists are checked before each update (objects that are gone are unlinked)");
     KLOG_INFO("heapwatch: %zu vtables indexed; once this game hosts a session, it scans the loaded areas' heaps (up to %zu KB and %.2f ms per "

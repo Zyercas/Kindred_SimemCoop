@@ -82,6 +82,10 @@ constexpr uintptr_t kAreaById = 0x3BCE40;            // MapAreaCtrlOwner* (map m
 constexpr uintptr_t kUpdateLists = 0x40D2E0;
 constexpr uintptr_t kUpdateListsParallel = 0x40D390; // the same lists on worker threads: list 9 every frame (exe+0x1BFD99).
                                                      // (manager, jobs, context, first list, count, max threads)
+// Window messages: (input device, hwnd, msg, wparam, lparam), called by the window procedure exe+0x2EAC00, result unused.
+// The device's mouse object at +0x60 is made later than the window; focus messages test it for null, mouse messages don't.
+constexpr uintptr_t kInputMessage = 0xAF0380;
+constexpr size_t kInputMouse = 0x60;
 // Journeys (docs/re-map.md, 22 Dec 2026). A journey's request: type at +0x04, map at +0x08.
 constexpr uintptr_t kBonfireTravel = 0xD5170;        // FeGroupTestBonfireTransitionList method 16 (list): confirm a row
 constexpr uintptr_t kHomewardCastable = 0x1A48A0;    // bool(): cast condition 3, only the homeward miracle has it

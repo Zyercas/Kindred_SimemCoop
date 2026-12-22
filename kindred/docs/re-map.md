@@ -436,4 +436,7 @@ Loose EzState files: Seeker of Fire ships `ezstate/event_*.esd` and `talk_*.esd`
 - The heap scan only reports now: its repair could have changed healthy pointers (19 "Map vtable + 0x10000" addresses are texts the exe uses),
   and the watchpoints have done their job. `exe+0x291C30` (multiplayer penalty) and `exe+0x2C6460` are asked before a host controller is made:
   a controller refused in its constructor is removed later, and removing the last one closes the session (`exe+0x2C9BD0`).
+- Start-up crash `exe+0xAF429B` (three dumps, 22 Dec 2026): the input device's message handler `exe+0xAF0380` uses its mouse object
+  (`+0x60`) without a null test on `WM_NCMOUSEMOVE` and `0x200`-`0x20A`. It is null until later in start-up, so any message loop run
+  before then (a message box, a shell call) crashes if the mouse is over the window. Fix: `hkInputMessage` (heapwatch.cpp).
 - Enemies outside the area where the session started are not in that table, so `NetEnemyManager` does not sync them. Needs its own design.
