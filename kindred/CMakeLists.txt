@@ -33,13 +33,16 @@ add_library(kindred SHARED
   mod/hooks.cpp
   mod/log.cpp
   mod/net_block.cpp
+  mod/notice.cpp
   mod/observe.cpp
+  mod/travel.cpp
+  mod/protocol.cpp
   mod/rules.cpp
   mod/save_redirect.cpp
   mod/session.cpp
   mod/steam.cpp)
 target_compile_definitions(kindred PRIVATE ${KINDRED_DEFS})
-target_link_libraries(kindred PRIVATE minhook ws2_32 bcrypt)
+target_link_libraries(kindred PRIVATE minhook ws2_32 bcrypt gdi32)
 set_target_properties(kindred PROPERTIES PREFIX "" OUTPUT_NAME "kindred")
 if(NOT MSVC)
   target_compile_options(kindred PRIVATE -Wall -Wextra)
@@ -59,11 +62,18 @@ option(KINDRED_TESTS "Build unit tests and the end-to-end stand-in game" ON)
 if(KINDRED_TESTS)
   enable_testing()
   add_executable(kindred_tests tests/test_rules.cpp mod/rules.cpp)
-  target_include_directories(kindred_tests PRIVATE mod)
-  if(MINGW)
-    target_link_options(kindred_tests PRIVATE -static -static-libgcc -static-libstdc++)
-  endif()
-  add_test(NAME kindred_tests COMMAND kindred_tests)
+  add_executable(kindred_test_protocol tests/test_protocol.cpp mod/protocol.cpp)
+  add_executable(kindred_test_progress tests/test_progress.cpp mod/progress.cpp)
+  foreach(test kindred_tests kindred_test_protocol kindred_test_progress)
+    target_include_directories(${test} PRIVATE mod)
+    if(MINGW)
+      target_link_options(${test} PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    if(NOT MSVC)
+      target_compile_options(${test} PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME ${test} COMMAND ${test})
+  endforeach()
 
   # build/e2e/ gets the launcher, the DLL and a stand-in "DarkSoulsII.exe" that writes a save and looks up
   # the official servers. Run e2e\kindred_launcher.exe and read e2e\fake_game_result.txt (see README.md).

@@ -40,6 +40,17 @@ int wmain() {
     hostent* he = gethostbyname("x.fromsoftware-game.net");
     fprintf(out, "gethostbyname_official=%s err=%d\n", he ? "resolved" : "null", WSAGetLastError());
 
+    // 4) Kindred tells the player that this isn't the supported game (the window stays hidden behind other programs).
+    wchar_t text[128] = L"";
+    for (int i = 0; i < 50 && !text[0]; ++i) {
+        DWORD pid = 0;
+        const HWND notice = FindWindowW(L"KindredNotice", nullptr);
+        GetWindowThreadProcessId(notice, &pid);
+        if (notice && pid == GetCurrentProcessId()) GetWindowTextW(notice, text, 128);
+        Sleep(100);
+    }
+    fprintf(out, "notice=%ls\n", text);
+
     fprintf(out, "done=1\n");
     fclose(out);
     return 0;

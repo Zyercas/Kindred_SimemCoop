@@ -4,13 +4,14 @@
 
 namespace kindred::config {
 
-inline constexpr char kVersion[] = "0.3.0-test23";
+inline constexpr char kVersion[] = "0.3.0-test24";
 
 struct Config {
     std::string password;         // empty = join-line mode (no lobby search, no password check)
-    int maxGuests = 3;            // 1..3 (password mode: the lobby's member limit)
+    int maxGuests = 3;            // 1..5 guests; over 3 raises the game's limit. Only 2 players have been tested.
     int hostKey = 0x78, joinKey = 0x79, leaveKey = 0x76;  // F9, F10, F7
     std::wstring saveExt = L".kc2";
+    bool realMultiplayerAnswer = false;  // test switch, see events.cpp
     bool requireSameContent = true;  // password mode: refuse a host whose mod files differ
 };
 

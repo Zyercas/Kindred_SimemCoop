@@ -39,7 +39,7 @@ namespace {
 // slots, which always exist in the caller's frame) and returns the original's rax. Detours only record (integer
 // registers only, see KINDRED_NO_SSE); Tick writes the log lines.
 using Fn8 = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-Fn8 oSendHome, oPhantomReturn, oFlagSet, oKeyGuide;
+Fn8 oSendHome, oFlagSet, oKeyGuide;
 
 
 struct Record {
@@ -72,10 +72,6 @@ KINDRED_NO_SSE uintptr_t hkSendHome(KINDRED_ARGS) {
     Note("SendEveryoneHome reason", a1, 0, KINDRED_CALLER());
     return oSendHome(KINDRED_PASS);
 }
-KINDRED_NO_SSE uintptr_t hkPhantomReturn(KINDRED_ARGS) {
-    Note("PhantomReturnAfterBoss", 0, 0, KINDRED_CALLER());
-    return oPhantomReturn(KINDRED_PASS);
-}
 KINDRED_NO_SSE uintptr_t hkFlagSet(KINDRED_ARGS) {
     Note("EventFlagSet", a1, a2 & 0xFF, KINDRED_CALLER());
     return oFlagSet(KINDRED_PASS);
@@ -83,7 +79,7 @@ KINDRED_NO_SSE uintptr_t hkFlagSet(KINDRED_ARGS) {
 // Key guide manager "show" (manager, info): info +0x0 = type, +0x10 = text ID if set (else the type's table entry).
 KINDRED_NO_SSE uintptr_t hkKeyGuide(KINDRED_ARGS) {
     const int32_t* info = reinterpret_cast<const int32_t*>(a1);
-    Note("prompt", static_cast<uint32_t>(info[0]), static_cast<uint32_t>(info[4]), KINDRED_CALLER());
+    if (info) Note("prompt", static_cast<uint32_t>(info[0]), static_cast<uint32_t>(info[4]), KINDRED_CALLER());
     return oKeyGuide(KINDRED_PASS);
 }
 
@@ -92,7 +88,7 @@ bool Readable(const void* p, size_t n) {
     MEMORY_BASIC_INFORMATION mbi;
     if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
         return false;
-    return reinterpret_cast<uintptr_t>(p) + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return n <= mbi.RegionSize - (reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(mbi.BaseAddress));
 }
 template <typename T>
 bool SafeRead(const void* base, size_t off, T& out) {
@@ -109,6 +105,21 @@ const void* Chase(uintptr_t globalRva, std::initializer_list<size_t> offsets) {
     return p;
 }
 
+// Loaded areas (see kAreaState in game.h) into ids[max]; returns how many.
+size_t LoadedAreas(uint32_t* ids, size_t max) {
+    const void* list = Chase(game::kGameManager, {0x38, 0x08});
+    int16_t count = 0;
+    if (!SafeRead(list, 0x1B6, count)) return 0;
+    size_t n = 0;
+    for (int i = 0; i < count && i < 42 && n < max; ++i) {
+        const void* owner = nullptr;
+        uint8_t state = 0;
+        if (SafeRead(list, 0x38 + 8 * static_cast<size_t>(i), owner) && SafeRead(owner, game::kAreaState, state) &&
+            state == game::kAreaLoaded && SafeRead(owner, 0x08, ids[n])) ++n;
+    }
+    return n;
+}
+
 std::string WorldLine() {
     char map[32] = "?", phantom[8] = "?", loading[8] = "?";
     uint32_t id = 0;
@@ -117,27 +128,39 @@ std::string WorldLine() {
     uint8_t v = 0;
     if (const void* net = Chase(game::kGameManager, {0xD0, 0xB0}); net && SafeRead(net, 0x3C, v)) snprintf(phantom, sizeof(phantom), "%u", v);
     if (const void* obj = Chase(game::kGameManager, {0x80, 0x08}); obj && SafeRead(obj, 0xBB4, v)) snprintf(loading, sizeof(loading), "%u", v);
-    // Areas the map manager keeps active (up to 3, -1 = none): GameManagerImp +0x38 -> +0x200 -> ids at +0x18/+0x28/+0x38.
     std::string areas;
-    if (const void* set = Chase(game::kGameManager, {0x38, 0x200})) {
-        for (size_t o = 0x18; o <= 0x38; o += 0x10) {
-            uint32_t a = 0;
-            if (!SafeRead(set, o, a) || a == 0xFFFFFFFF) continue;
-            char buf[24];
-            snprintf(buf, sizeof(buf), " m%02u_%02u_%02u_%02u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
-            areas += buf;
-        }
+    uint32_t loaded[8] = {};
+    const size_t n = LoadedAreas(loaded, 8);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t a = loaded[i];
+        char buf[24];
+        snprintf(buf, sizeof(buf), " m%02u_%02u_%02u_%02u", a >> 24, (a >> 16) & 255, (a >> 8) & 255, a & 255);
+        areas += buf;
     }
     return std::string("map ") + map + " phantom " + phantom + " loading " + loading + " areas" + (areas.empty() ? " ?" : areas);
 }
 
 }  // namespace
 
+bool WorldSettled() {
+    uint8_t loading = 1;
+    uint32_t state = 0;  // 30 = in game
+    const void* gm = Chase(game::kGameManager, {});
+    const void* obj = Chase(game::kGameManager, {0x80, 0x08});
+    return gm && obj && SafeRead(obj, 0xBB4, loading) && SafeRead(gm, 0x24AC, state) && loading == 0 && state == 30;
+}
+
+protocol::Player Here() {
+    protocol::Player p;
+    if (const void* cur = Chase(game::kNetHolder, {0x20, 0x5B8})) SafeRead(cur, 0xC, p.area);
+    LoadedAreas(p.active, 8);
+    p.settled = WorldSettled();
+    return p;
+}
+
 bool Install() {
     bool ok = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kSendEveryoneHome)), reinterpret_cast<void*>(&hkSendHome),
                                  reinterpret_cast<void**>(&oSendHome), "send everyone home");
-    ok = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kPhantomReturnAfterBoss)), reinterpret_cast<void*>(&hkPhantomReturn),
-                            reinterpret_cast<void**>(&oPhantomReturn), "phantom return after boss") && ok;
     ok = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kEventFlagSet)), reinterpret_cast<void*>(&hkFlagSet),
                             reinterpret_cast<void**>(&oFlagSet), "event flag set") && ok;
     ok = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kKeyGuideShow)), reinterpret_cast<void*>(&hkKeyGuide),

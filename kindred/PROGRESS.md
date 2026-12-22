@@ -1,6 +1,6 @@
 # Kindred Co-op: progress so far
 
-*Last updated 21 December 2026. Current build: 0.3.0-test15.*
+*Last updated 22 December 2026. Current build: 0.3.0-test24 (not run in the game yet).*
 
 Kindred Co-op is an original co-op mod for **Dark Souls II: Scholar of the First Sin** (PC, 64-bit, game
 version 1.03), written from scratch. It runs next to Mod Engine mods such as Seeker of Fire and doesn't touch
@@ -34,7 +34,7 @@ their files.
 | Fail-safe | If either part above can't be set up, the game is closed instead of running half-protected. |
 | Sessions | **F9** (host) and **F10** (join) drive the game's own session and summon code, using a Steam lobby and Steam P2P. |
 | Online state | Clears the game's two "offline" flags (they turn on because the server login is blocked) and keeps them cleared for as long as a co-op session runs. |
-| World rules | Area events and event scripts never see a multiplayer session, so the black fog walls are never created (**F11** turns this off, test only). In a session the guest's event and talk scripts and bonfire prompt treat the guest as a host. Every other "visitor" check that fires on the guest is logged once per call site. **F8** writes a marker line in the log. |
+| World rules | Area events and event scripts never see a multiplayer session, so the black fog walls are never created. In a session the guest's event and talk scripts and bonfire prompt treat the guest as a host. Every other "visitor" check that fires on the guest is logged once per call site. **F8** writes a marker line in the log. |
 | Log | `Game\kindred\kindred.log`, rewritten on every launch. |
 
 ### Hosting and joining
@@ -72,6 +72,7 @@ their files.
 | 21 | Heap watch capped at 1 MB and 0.25 ms per frame, scan time logged; repeated false finds counted instead of logged | Still 5 ms a frame on the guest's PC (stalls up to 255 ms), about 1 ms on the host. Joining failed at first: unzipping the release replaced the host's kindred.ini, so the host ran without a password while the guest searched for password lobbies. Played again: the host travelled to Things Betwixt while the guest stayed in Majula, the guest rested (the host's world reset), the host rested and travelled back to Majula and crashed in the entity update lists (exe+0x40D33B), like test 19's 23:14 crash: an object of the unloaded area was still listed. For the guest the black fog between areas is still there, and a big door blocks the next area |
 | 22 | Heap watch only on the host, 16 KB steps, pauses after a slow frame. The release shipped kindred.example.ini instead of kindred.ini (undone in test 23) | Not run (test 21 was played) |
 | 23 | Update-list guard: listed objects that are gone are unlinked before the game updates them (the travel crash). The release ships kindred.ini again | Built, not run yet |
+| 24 | Stability and groundwork, below | Built with no warnings, unit tests and the stand-in game pass. Not run in the game yet |
 
 ## Pull request #1 (Zyercas, merged 21 Dec 2026)
 
@@ -116,13 +117,15 @@ in [docs/re-map.md](docs/re-map.md).
   - The host travels and the game updates an object of the area it just unloaded (tests 19 and 21). Test 23 unlinks
     such objects before the update and logs them.
   - A stray write sets bit 16 in a map object; the game crashes later when it uses it (five crashes, tests 13-19).
-    The heap watch (host only) looks for it, repairs map objects and tries to catch the writer.
+    The writer was found in the exe (`0x517E70`, see `docs/re-map.md`) and test 24 has a fix. **Verify in game.**
+- Story journeys (memories, the ending, the primal bonfires) can still start during a session: Kindred only warns.
+- Enemies outside the area where the session started are not kept in sync by the game.
 - The guest still meets the black fog between areas, and a big door blocks the next area for him. The host doesn't.
 - The guest sees NPCs now, but the Firekeeper twice.
 - The game keeps turning its offline flags back on, and Kindred clears them every frame during a session. That
   works, but it's a workaround.
 - Two values in the host's summon data are still guesses (sign type 1, two numbers set to 0).
-- The test builds write large logs and include test hotkeys (F8, F11); both go before a release.
+- The test builds write large logs and include a test hotkey (F8); both go before a release.
 
 ## What was done in tests 19-23 (21-22 Dec 2026)
 
@@ -142,6 +145,32 @@ in [docs/re-map.md](docs/re-map.md).
 - **Test 23.** Before the game updates its object lists, Kindred checks every entry and removes objects that are
   gone, with a log line. That should turn the travel crash into a log line. The release ships `kindred.ini` again.
 
+- **Test 24** (**verify in game**, nothing here has run in it):
+  - A guest's rest resets the host's world only after it has been settled for 2 seconds, never while loading. The reset
+    used to run at once, and both travel crashes came shortly after a guest's rest.
+  - F11 is gone: bringing the black fog back and removing it is a known crash. The enemy lookup guard also checks for
+    a missing map manager.
+  - Co-op is refused when a hook it needs is missing, or the exe isn't 1.03.
+  - 1 to 5 guests, rejoining, retry when the game refuses a guest, one place that clears a session, and the leave key
+    cancels a pending search or invite. Only 2 players have been tested.
+  - Messages to the player in a small window: why something was refused, who joined, when the session ended.
+  - Channel 7 now carries framed messages (`mod/protocol.*`), and guests read it too. Hello/Welcome compare the Kindred
+    version and mod files, also in join-line mode. Once a second State shares each player's area and loaded areas.
+  - From that, a warning when the group is spread over more areas than the game can keep loaded. Only a warning until a
+    test shows the readings are right.
+  - The file format for a guest's shared progress (`mod/progress.*`), in the tests only.
+  - The bit-16 writer: when a session ends, the host's game writes to the enemy records of the area where the session
+    started, even if that area was unloaded and its memory reused. Kindred now drops those links when the area unloads.
+    Very likely the cause of the five crashes, and probably of the two travel crashes.
+  - Travel is refused during a session: bonfire travel, homeward items and spells, New Game+. A guest isn't let in while
+    the host is loading or travelling.
+  - The host asks the game's own checks before accepting a guest: a refused guest could close the whole session.
+  - The update-list guard also covers the list that worker threads update, and keeps the live objects after a dead one.
+  - The heap watch only reports now. Its repair and its watchpoints are gone.
+  - `max_guests` defaults to 3, the game's own limit. 4 or 5 raises that limit.
+  - `[test] real_multiplayer_answer = 1` gives scripts the true "multiplayer" answer (default off), to test if the black
+    fog really depends on it.
+
 ## To do (agreed 22 Dec 2026)
 
 Seamless rules, with where Kindred stands:
@@ -158,10 +187,12 @@ Seamless rules, with where Kindred stands:
 
 Order:
 
-1. Stability: no crash when the host travels or the players are apart (tests 23+).
+1. Stability: no crash when the host travels or the players are apart (tests 23+): run test 24, first alone, then
+   with two players. Keep the party within two areas. No new features before three 2-hour sessions without a crash.
 2. The guest's black fog and the door to the next area.
 3. Shared bonfires, then bosses, doors and levers in both saves.
-4. Each player travels on his own.
+4. Travel as a group: the session ends, the host travels, the guests rejoin by themselves. Separate travel is out: the
+   game can't keep that many areas loaded.
 5. Death: respawn at your own last bonfire in the same world.
 6. NPCs: one Firekeeper, talks synced.
 7. Release cleanup: remove the test logging and hotkeys, refresh the README.

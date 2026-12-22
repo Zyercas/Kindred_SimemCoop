@@ -1,4 +1,4 @@
-// Unit tests for the save path rule and the server match. Runs on any OS.
+// Unit tests for the platform-independent rules.
 #include <cstdio>
 #include <string>
 
@@ -89,7 +89,64 @@ static void TestSmallParsers() {
     CHECK(rules::ParseModEngine("").overrideDir.empty());
 }
 
+static void TestSessions() {
+    CHECK(rules::ClampGuests(-1) == 1);
+    CHECK(rules::ClampGuests(0) == 1);
+    CHECK(rules::ClampGuests(1) == 1);
+    CHECK(rules::ClampGuests(3) == 3);
+    CHECK(rules::ClampGuests(5) == 5);
+    CHECK(rules::ClampGuests(6) == 5);
+
+    const std::set<uint64_t> members{10, 20, 30};
+    CHECK(rules::NextGuest({}, {}, 0) == 0);
+    CHECK(rules::NextGuest(members, {}, 0) == 10);
+    CHECK(rules::NextGuest(members, {20}, 10) == 30);  // refusal doesn't block later guests
+    CHECK(rules::NextGuest(members, {20, 30}, 30) == 10);  // retry
+    CHECK(rules::NextGuest(members, {20, 30}, 10) == 10);
+    CHECK(rules::NextGuest(members, members, 30) == 0);
+
+    auto accepted = members;
+    rules::RemoveDeparted(accepted, {10, 30});
+    CHECK(accepted.size() == 2);
+    CHECK(rules::NextGuest(members, accepted, 30) == 20);  // rejoining guest
+    rules::RemoveDeparted(accepted, {});
+    CHECK(accepted.empty());
+
+    rules::SessionActivity session;
+    CHECK(!session.Ended(false, 0));
+    CHECK(!session.Ended(false, 60000));  // a new lobby can be idle
+    CHECK(!session.Ended(true, 61000));
+    CHECK(!session.Ended(false, 62000));
+    CHECK(!session.Ended(false, 64999));
+    CHECK(!session.Ended(true, 65000));  // activity restarts the grace period
+    CHECK(!session.Ended(false, 66000));
+    CHECK(!session.Ended(false, 68999));
+    CHECK(session.Ended(false, 69000));
+    session = {};
+    CHECK(!session.Ended(false, 80000));
+}
+
+static void TestParty() {
+    const uint32_t a = 0x0A040000, b = 0x0A0A0000, c = 0x0A100000, none = 0xFFFFFFFF;
+    auto at = [](uint32_t area, uint32_t x, uint32_t y, uint32_t z) { return protocol::Player{1, area, {x, y, z}, true}; };
+    CHECK(rules::PartyTogether(at(a, a, none, none), {}));
+    CHECK(rules::PartyTogether(at(a, a, none, none), {at(a, a, b, none)}));
+    CHECK(rules::PartyTogether(at(a, a, b, none), {at(b, b, a, none)}));   // neighbours, both loaded
+    CHECK(!rules::PartyTogether(at(a, a, none, none), {at(b, b, a, none)}));  // host doesn't have b loaded
+    CHECK(!rules::PartyTogether(at(a, a, b, none), {at(b, b, c, none)}));     // guest doesn't have a loaded
+    CHECK(!rules::PartyTogether(at(a, a, b, c), {at(b, a, b, c), at(c, a, b, c)}));  // three areas
+    CHECK(rules::PartyTogether(at(a, a, b, c), {at(b, a, b, c), at(b, a, b, c), at(a, a, b, c)}));
+    CHECK(rules::PartyTogether(at(none, none, none, none), {at(b, b, none, none)}));  // unknown: no warning
+    CHECK(rules::PartyTogether(at(a, a, none, none), {at(0, none, none, none)}));
+    protocol::Player loading = at(b, b, none, none);
+    loading.settled = false;
+    CHECK(rules::PartyTogether(at(a, a, none, none), {loading}));
+    CHECK(rules::PartyTogether(loading, {at(a, a, none, none)}));
+}
+
 int main() {
+    TestParty();
+    TestSessions();
     TestSavePaths();
     TestSmallParsers();
     TestHosts();

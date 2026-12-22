@@ -34,7 +34,7 @@ void Load(const std::wstring& iniPath) {
     c.password = log::Utf8(ReadW(L"session", L"password", L""));
     if (c.password.size() > 64) c.password.resize(64);
     const int guests = GetPrivateProfileIntW(L"session", L"max_guests", 3, g_ini.c_str());
-    c.maxGuests = guests < 1 ? 1 : guests > 3 ? 3 : guests;
+    c.maxGuests = rules::ClampGuests(guests);
     c.hostKey = Key(L"host_key", 0x78);
     c.joinKey = Key(L"join_key", 0x79);
     c.leaveKey = Key(L"leave_key", 0x76);
@@ -42,6 +42,8 @@ void Load(const std::wstring& iniPath) {
     if (rules::IsValidSaveExtension(ext)) c.saveExt = L"." + ext;
     else KLOG_INFO("kindred.ini: save extension '%s' isn't usable (2-8 letters/digits, not sl2 or co2); using kc2",
                    log::Utf8(ext).c_str());
+    c.realMultiplayerAnswer = GetPrivateProfileIntW(L"test", L"real_multiplayer_answer", 0, g_ini.c_str()) != 0;
+    if (c.realMultiplayerAnswer) KLOG_INFO("config: TEST real_multiplayer_answer is on");
     c.requireSameContent = GetPrivateProfileIntW(L"compat", L"require_same_content", 1, g_ini.c_str()) != 0;
     KLOG_INFO("config: password %s, max guests %d, keys host F%d / join F%d / leave F%d, saves %s, same mod files %s",
               c.password.empty() ? "not set (join-line mode)" : "set (password lobbies)", c.maxGuests, c.hostKey - 0x6F,

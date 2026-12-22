@@ -1,6 +1,11 @@
 // Pure logic with no Windows dependencies, so it can be unit-tested on any OS.
 #pragma once
+#include <cstdint>
+#include <set>
 #include <string>
+#include <vector>
+
+#include "protocol.h"
 
 namespace kindred::rules {
 
@@ -19,6 +24,24 @@ int KeyFromName(const std::string& name);
 
 // A usable co-op save extension without the dot: 2..8 ASCII letters/digits, not sl2 (vanilla) or co2 (Seamless Co-op).
 bool IsValidSaveExtension(const std::wstring& ext);
+
+int ClampGuests(int guests);
+
+void RemoveDeparted(std::set<uint64_t>& guests, const std::set<uint64_t>& members);
+
+// Pick one unaccepted member per poll, rotating past refusals. The host is excluded from members.
+uint64_t NextGuest(const std::set<uint64_t>& members, const std::set<uint64_t>& accepted, uint64_t previous);
+
+struct SessionActivity {
+    bool seenActive = false;
+    uint64_t idleDeadline = 0;
+    bool Ended(bool active, uint64_t now);
+};
+
+// The game keeps about three areas loaded, in one heap; the known host crashes followed players being spread out. True if
+// the party spans at most two areas and the host and each guest have each other's area loaded. Players who are loading or
+// whose area is unknown are left out.
+bool PartyTogether(const protocol::Player& host, const std::vector<protocol::Player>& guests);
 
 // The lobby id after "+connect_lobby" in a command line (Steam adds it when a friend's invite starts the game);
 // 0 if absent or not a Steam lobby id.

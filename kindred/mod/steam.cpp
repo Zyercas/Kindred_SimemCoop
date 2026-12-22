@@ -129,9 +129,9 @@ uint64_t LobbyByIndex(int index) {
 
 // --- Kindred's P2P channel
 
-bool SendP2P(uint64_t to, const void* data, uint32_t size, int channel) {
+bool SendP2P(uint64_t to, const void* data, uint32_t size, int channel, bool reliable) {
     void* n = Networking();
-    return n && Call<bool>(n, 0, to, data, size, 2 /* k_EP2PSendReliable */, channel);
+    return n && Call<bool>(n, 0, to, data, size, reliable ? 2 : 1 /* k_EP2PSendReliable, ...UnreliableNoDelay */, channel);
 }
 
 bool ReadP2P(void* out, uint32_t cap, uint32_t& size, uint64_t& from, int channel) {

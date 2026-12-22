@@ -7,21 +7,22 @@
 // areas or the host had travelled, and most came right after the guest left.
 //
 // Each loaded area has its own 14 MB heap (MapAreaCtrlOwner +0x88, a DLDynamicHeap; its arena is [+0x18, +0x20)).
-// This scans those heaps a few MB per frame for vtable pointers off by +0x10000 and logs each one when found, so the
-// log shows what happened just before. A map class is repaired, and a hardware write watchpoint goes on it: if the
-// stray write comes back, the log names the instruction that made it, with its registers and the call stack.
+// This scans those heaps a little per frame for vtable pointers off by +0x10000 and logs each one when found: the check that
+// the fix below holds. It changes nothing: a few such values are healthy pointers to strings in the exe.
 //
 // Update-list guard (test 23): before the game updates its entity lists, every listed node is checked. A node that
 // can't be read, or whose object has no vtable inside the exe, belongs to an object that is gone (the travel crashes
 // of tests 19 and 21): it is unlinked, its successor found by walking the list backwards, and the log says so.
+//
+// The writer (static finding, 22 Dec 2026, docs/re-map.md): exe+0x517E70, NetEnemyManager's end of session on the host. Its
+// table points at the enemy records of the area where the session started. Leaving that area frees the records but not the
+// table, so the end of the session set bit 16 in whatever used that memory by then, and enemy packets wrote there too.
+// DropFreedRecords below removes the pointers when the records are freed. (verify in game)
 #include "heapwatch.h"
 
 #include <windows.h>
 
-#include <tlhelp32.h>
-
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -104,23 +105,19 @@ Area g_areas[16];
 int g_nAreas = 0;
 
 // GameManagerImp +0x38 (map manager) -> +0x08: area owners at +0x38 (count: int16 at +0x1B6), the list the game's
-// area-by-id lookup (exe+0x3BCE40) walks. Only the map manager's active areas count (+0x200, ids at
-// +0x18/+0x28/+0x38, the "areas" of the world line). In test 20 the three active areas shared one heap.
+// area-by-id lookup (exe+0x3BCE40) walks. Only loaded areas count. All areas share one heap (exe+0x3DC0A0).
 int ReadAreas(Area* out, int max) {
     const uintptr_t gm = Ptr(game::Addr(game::kGameManager));
     const uintptr_t mapman = gm ? Ptr(gm + 0x38) : 0;
     const uintptr_t list = mapman ? Ptr(mapman + 0x8) : 0;
     if (!list || !Readable(list + 0x1B6, 2)) return 0;
-    uint32_t active[3] = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF};
-    if (const uintptr_t set = Ptr(mapman + 0x200); set && Readable(set + 0x18, 0x24))
-        for (int k = 0; k < 3; ++k) active[k] = *reinterpret_cast<const uint32_t*>(set + 0x18 + 0x10 * k);
     const int count = *reinterpret_cast<const int16_t*>(list + 0x1B6);
     int n = 0;
     for (int i = 0; i < count && i < 42 && n < max; ++i) {
         const uintptr_t owner = Ptr(list + 0x38 + 8 * i);
-        if (!owner || !Readable(owner, 0x1E8)) continue;
+        if (!owner || !Readable(owner, game::kAreaState + 1)) continue;
         const uint32_t id = *reinterpret_cast<const uint32_t*>(owner + 8);
-        if (id != active[0] && id != active[1] && id != active[2]) continue;
+        if (*reinterpret_cast<const uint8_t*>(owner + game::kAreaState) != game::kAreaLoaded) continue;
         const uintptr_t heap = Ptr(owner + 0x88);
         if (!heap || !IsVtable(Ptr(heap))) continue;
         const uintptr_t lo = Ptr(heap + 0x18), hi = Ptr(heap + 0x20);
@@ -130,182 +127,6 @@ int ReadAreas(Area* out, int max) {
         if (!dup) out[n++] = {id, lo, hi};
     }
     return n;
-}
-
-bool InLoadedArea(uintptr_t a) {
-    for (int i = 0; i < g_nAreas; ++i)
-        if (a >= g_areas[i].lo && a < g_areas[i].hi) return true;
-    return false;
-}
-
-// --- Hardware write watchpoints (debug registers 0-3, set on every thread of the game)
-
-struct Slot {
-    std::atomic<uintptr_t> addr{0};
-    uint32_t expect = 0;  // the repaired low dword
-    std::atomic<int> hits{0};
-};
-Slot g_slot[4];
-
-struct Hit {
-    std::atomic<bool> ready{false};
-    int slot;
-    DWORD tid;
-    uintptr_t addr, rip;
-    uint32_t value;
-    uint64_t regs[16];
-    uintptr_t stack[12];
-    int nstack;
-};
-constexpr int kMaxHits = 24;
-Hit g_hits[kMaxHits];
-std::atomic<int> g_hitWrite{0};
-int g_hitRead = 0;
-
-LONG CALLBACK OnException(EXCEPTION_POINTERS* ep) {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
-    CONTEXT* c = ep->ContextRecord;
-    bool ours = false;
-    for (int n = 0; n < 4; ++n) {
-        const uintptr_t a = g_slot[n].addr.load();
-        if (!a || !(c->Dr6 & (1ull << n))) continue;
-        ours = true;
-        g_slot[n].hits.fetch_add(1);
-        const int k = g_hitWrite.fetch_add(1);
-        if (k >= kMaxHits) continue;
-        Hit& h = g_hits[k];
-        h.slot = n;
-        h.tid = GetCurrentThreadId();
-        h.addr = a;
-        h.rip = c->Rip;  // a data breakpoint fires after the write: this is the next instruction
-        h.value = *reinterpret_cast<const volatile uint32_t*>(a);
-        const uint64_t r[16] = {c->Rax, c->Rcx, c->Rdx, c->Rbx, c->Rsp, c->Rbp, c->Rsi, c->Rdi,
-                                c->R8,  c->R9,  c->R10, c->R11, c->R12, c->R13, c->R14, c->R15};
-        std::memcpy(h.regs, r, sizeof(r));
-        h.nstack = 0;
-        const uintptr_t top = reinterpret_cast<uintptr_t>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
-        for (uintptr_t p = c->Rsp; p + 8 <= top && p < c->Rsp + 0x800 && h.nstack < 12; p += 8) {
-            const uintptr_t v = *reinterpret_cast<const uintptr_t*>(p);
-            if (v - g_base < g_size) h.stack[h.nstack++] = v;
-        }
-        h.ready.store(true, std::memory_order_release);
-    }
-    if (!ours) return EXCEPTION_CONTINUE_SEARCH;
-    c->Dr6 = 0;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-std::atomic<int> g_threadsSet{0};
-
-DWORD WINAPI ApplyThread(LPVOID) {
-    uint64_t dr[4], dr7 = 0;
-    for (int n = 0; n < 4; ++n) {
-        dr[n] = g_slot[n].addr.load();
-        if (dr[n]) dr7 |= (1ull << (2 * n)) | (1ull << (16 + 4 * n)) | (3ull << (18 + 4 * n));  // local, write, 4 bytes
-    }
-    const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    int done = 0;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
-        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (!t) continue;
-        if (SuspendThread(t) != static_cast<DWORD>(-1)) {
-            alignas(16) CONTEXT c{};
-            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (GetThreadContext(t, &c)) {
-                c.Dr0 = dr[0], c.Dr1 = dr[1], c.Dr2 = dr[2], c.Dr3 = dr[3], c.Dr7 = dr7;
-                done += SetThreadContext(t, &c) ? 1 : 0;
-            }
-            ResumeThread(t);
-        }
-        CloseHandle(t);
-    }
-    CloseHandle(snap);
-    g_threadsSet = done;
-    return 0;
-}
-
-// Runs the setter on a helper thread, so it can also set the registers of this (the game's main) thread.
-int ApplyDebugRegs() {
-    g_threadsSet = 0;
-    HANDLE t = CreateThread(nullptr, 0, ApplyThread, nullptr, 0, nullptr);
-    if (!t) return 0;
-    WaitForSingleObject(t, 3000);
-    CloseHandle(t);
-    return g_threadsSet.load();
-}
-
-void Arm(uintptr_t at, uint32_t expect) {
-    int n = 0;
-    while (n < 4 && g_slot[n].addr.load()) ++n;
-    if (n == 4) {
-        KLOG_INFO("heapwatch:   (all 4 debug registers in use: %p not watched)", reinterpret_cast<void*>(at));
-        return;
-    }
-    g_slot[n].expect = expect;
-    g_slot[n].hits = 0;
-    g_slot[n].addr = at;
-    KLOG_INFO("heapwatch:   watching %p for writes (debug register %d, set on %d threads)", reinterpret_cast<void*>(at), n,
-              ApplyDebugRegs());
-}
-
-void Disarm(int n, const char* why) {
-    const uintptr_t a = g_slot[n].addr.exchange(0);
-    if (!a) return;
-    KLOG_INFO("heapwatch: stopped watching %p (%s; %d writes seen; %d threads updated)", reinterpret_cast<void*>(a), why,
-              g_slot[n].hits.load(), ApplyDebugRegs());
-}
-
-std::string Where(uintptr_t a) {
-    char b[MAX_PATH + 32];
-    if (a - g_base < g_size) {
-        snprintf(b, sizeof(b), "exe+%llx", static_cast<unsigned long long>(a - g_base));
-        return b;
-    }
-    HMODULE m = nullptr;
-    wchar_t path[MAX_PATH] = L"?";
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(a), &m) && m) {
-        GetModuleFileNameW(m, path, MAX_PATH);
-        const wchar_t* name = wcsrchr(path, L'\\');
-        snprintf(b, sizeof(b), "%ls+%llx", name ? name + 1 : path,
-                 static_cast<unsigned long long>(a - reinterpret_cast<uintptr_t>(m)));
-    } else {
-        snprintf(b, sizeof(b), "%p", reinterpret_cast<void*>(a));
-    }
-    return b;
-}
-
-void DrainHits() {
-    while (g_hitRead < kMaxHits && g_hitRead < g_hitWrite.load()) {
-        Hit& h = g_hits[g_hitRead];
-        if (!h.ready.load(std::memory_order_acquire)) return;
-        ++g_hitRead;
-        const bool stray = h.value == (g_slot[h.slot].expect | kBit);
-        KLOG_INFO("heapwatch: WRITE to %p (debug register %d) by the instruction before %s, thread %lu: low dword now %08x%s",
-                  reinterpret_cast<void*>(h.addr), h.slot, Where(h.rip).c_str(), h.tid, h.value,
-                  stray ? " -> bit 16 set again: THIS IS THE STRAY WRITE" : " (another write; the object may be gone)");
-        static const char* names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-                                        "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
-        std::string regs, stack;
-        char b[48];
-        for (int i = 0; i < 16; ++i) {
-            snprintf(b, sizeof(b), " %s=%llx", names[i], static_cast<unsigned long long>(h.regs[i]));
-            regs += b;
-        }
-        for (int i = 0; i < h.nstack; ++i) stack += " " + Where(h.stack[i]);
-        KLOG_INFO("heapwatch:   registers%s", regs.c_str());
-        KLOG_INFO("heapwatch:   stack%s", stack.empty() ? " (no exe addresses)" : stack.c_str());
-    }
-    if (g_hitRead == kMaxHits && g_hitWrite.load() > kMaxHits) {
-        static bool said = false;
-        if (!said) KLOG_INFO("heapwatch: more than %d watchpoint hits, no more logged", kMaxHits);
-        said = true;
-    }
 }
 
 // --- The scan
@@ -328,23 +149,19 @@ void Found(uintptr_t at, uint64_t v, const Area& a) {
     ++g_found;
     const uintptr_t good = v - kBit;
     const char* name = ClassName(good);
-    const bool map = std::strncmp(name, ".?AVMap", 7) == 0 || std::strncmp(name, ".?AV?$Map", 9) == 0;
-    if (!map) {
-        // Not repaired, so only worth a few lines: test 20 found exe+0x10C5200 (a pointer to static data that happens
-        // to equal a job class's vtable + 0x10000) in 60 objects.
-        auto it = std::find_if(g_perValue.begin(), g_perValue.end(), [v](const auto& e) { return e.first == v; });
-        if (it == g_perValue.end() && g_perValue.size() < 64) it = g_perValue.insert(g_perValue.end(), {v, 0});
-        if (it == g_perValue.end() || it->second >= 3) {
-            ++g_quiet;
-            return;
-        }
-        if (++it->second == 3) KLOG_INFO("heapwatch: (more %s + 0x10000 values are counted, not logged)", name);
+    // A value is only worth a few lines: test 20 found exe+0x10C5200 (a pointer to static data that happens
+    // to equal a job class's vtable + 0x10000) in 60 objects.
+    auto it = std::find_if(g_perValue.begin(), g_perValue.end(), [v](const auto& e) { return e.first == v; });
+    if (it == g_perValue.end() && g_perValue.size() < 64) it = g_perValue.insert(g_perValue.end(), {v, 0});
+    if (it == g_perValue.end() || it->second >= 3) {
+        ++g_quiet;
+        return;
     }
+    if (++it->second == 3) KLOG_INFO("heapwatch: (more %s + 0x10000 values are counted, not logged)", name);
     KLOG_INFO("heapwatch: FOUND in the heap of area %s at %p (+0x%llx): %s vtable + 0x10000 (exe+%llx instead of exe+%llx), "
-              "a stray write set bit 16 -> %s",
+              "either a stray write set bit 16 or it is a healthy pointer",
               AreaName(a.id).c_str(), reinterpret_cast<void*>(at), static_cast<unsigned long long>(at - a.lo), name,
-              static_cast<unsigned long long>(v - g_base), static_cast<unsigned long long>(good - g_base),
-              map ? "repaired" : "not a map class, left alone");
+              static_cast<unsigned long long>(v - g_base), static_cast<unsigned long long>(good - g_base));
     std::string around;
     char b[40];
     for (int k = -4; k <= 5; ++k) {
@@ -354,9 +171,6 @@ void Found(uintptr_t at, uint64_t v, const Area& a) {
         around += b;
     }
     KLOG_INFO("heapwatch:   around it:%s", around.c_str());
-    if (!map) return;
-    *reinterpret_cast<uint64_t*>(at) = good;
-    Arm(at, static_cast<uint32_t>(good));
 }
 
 void ScanRange(uintptr_t lo, uintptr_t hi, const Area& a) {
@@ -383,11 +197,6 @@ void StartPass() {
     if (line != g_areaLine) {
         g_areaLine = line;
         KLOG_INFO("heapwatch: area heaps now:%s", line.empty() ? " none" : line.c_str());
-    }
-    for (int n = 0; n < 4; ++n) {
-        const uintptr_t a = g_slot[n].addr.load();
-        if (a && !InLoadedArea(a)) Disarm(n, "its area is no longer loaded");
-        else if (a && g_slot[n].hits.load() >= 6) Disarm(n, "enough writes seen");
     }
 }
 
@@ -443,6 +252,8 @@ void Scan() {
 
 using UpdateLists_t = void(__fastcall*)(uint8_t* manager, void* arg, uint32_t first, uint32_t count);
 UpdateLists_t oUpdateLists;
+using UpdateParallel_t = uintptr_t(__fastcall*)(uint8_t* manager, void* jobs, void* context, uint32_t first, uint32_t count, uint32_t threads);
+UpdateParallel_t oUpdateParallel;
 
 struct Region {
     uintptr_t lo, hi;
@@ -452,6 +263,7 @@ int g_okN = 0;
 uint64_t g_unlinked = 0;
 
 bool NodeReadable(uintptr_t n) {  // the node and its object: [n - 0x20, n + 0x10)
+    if (n < 0x10000 || n > UINTPTR_MAX - 0x10) return false;  // null or garbage: n - 0x20 must not wrap around
     const uintptr_t lo = n - 0x20, hi = n + 0x10;
     for (int i = 0; i < g_okN; ++i)
         if (lo >= g_ok[i].lo && hi <= g_ok[i].hi) return true;
@@ -474,24 +286,38 @@ bool BadNode(uintptr_t n) {
 uintptr_t& Prev(uintptr_t n) { return *reinterpret_cast<uintptr_t*>(n); }
 uintptr_t& Next(uintptr_t n) { return *reinterpret_cast<uintptr_t*>(n + 8); }
 
-// `bad` follows `prev` in list `i`. Its successor is the node whose prev is still `bad`: found from the tail backwards.
+// `bad` follows `prev` in list `i`. Walks from the tail backwards to `bad` (or to `prev`, if only prev's next pointer was
+// damaged) and joins `prev` to the last live node met: the first live one after `bad`. Dead nodes on the way are passed
+// while their links still agree, and never written to: their memory may belong to something else by now.
 uintptr_t Unlink(uintptr_t sent, uintptr_t prev, uintptr_t bad, uint32_t i) {
-    uintptr_t m = sent, p = Prev(sent);
-    for (int steps = 0; p != bad; ++steps) {
-        if (p == sent || p == prev || BadNode(p) || steps > 200000) {
+    uintptr_t m = sent, from = sent, p = Prev(sent);
+    bool whole = true;  // false: live nodes between prev and m may be lost
+    for (int steps = 0; p != bad && p != prev; ++steps) {
+        if (p == sent || steps > 200000) {  // the two directions disagree
             m = 0;
             break;
         }
-        m = p;
+        if (!BadNode(p)) m = p;
+        else if (!p || (p & 7) || !NodeReadable(p) || Next(p) != from) {
+            whole = false;
+            break;
+        }
+        from = p;
         p = Prev(p);
     }
+    // Joining to a node before prev would make a loop, and the game would never leave it.
+    for (uintptr_t q = Next(sent); m && m != sent && q != bad; q = Next(q))
+        if (q == m) m = 0;
     ++g_unlinked;
     const uintptr_t vt = NodeReadable(bad) ? *reinterpret_cast<const uintptr_t*>(bad - 0x20) : 0;
     if (m) {
         Next(prev) = m;
         Prev(m) = prev;
-        KLOG_INFO("guard: update list %u held %p, an object that is gone (vtable %p): unlinked, the list goes on at %p",
-                  i, reinterpret_cast<void*>(bad - 0x20), reinterpret_cast<void*>(vt), reinterpret_cast<void*>(m));
+        KLOG_INFO("guard: update list %u held %p, an object that is gone (vtable %p): unlinked, the list goes from %p to %p%s",
+                  i, reinterpret_cast<void*>(bad - 0x20), reinterpret_cast<void*>(vt), reinterpret_cast<void*>(prev),
+                  reinterpret_cast<void*>(m), (bad ^ kBit) == m ? " (only bit 16 of the link was wrong: a stray write)" :
+                  !whole ? " (objects between them can't be followed and stop updating)" :
+                  p == prev ? " (only the link was damaged)" : "");
         return m;
     }
     Next(prev) = sent;
@@ -502,7 +328,7 @@ uintptr_t Unlink(uintptr_t sent, uintptr_t prev, uintptr_t bad, uint32_t i) {
     return sent;
 }
 
-void __fastcall hkUpdateLists(uint8_t* manager, void* arg, uint32_t first, uint32_t count) {
+void CheckLists(uint8_t* manager, uint32_t first, uint32_t count) {
     g_okN = 0;
     for (uint32_t i = first; i < first + count && i < 32; ++i) {
         const uintptr_t sent = reinterpret_cast<uintptr_t>(manager) + 8 + 16 * i;
@@ -516,7 +342,52 @@ void __fastcall hkUpdateLists(uint8_t* manager, void* arg, uint32_t first, uint3
             n = Next(n);
         }
     }
+}
+
+void __fastcall hkUpdateLists(uint8_t* manager, void* arg, uint32_t first, uint32_t count) {
+    CheckLists(manager, first, count);
     oUpdateLists(manager, arg, first, count);
+}
+
+// The workers start inside the original, so the check needs no lock.
+uintptr_t __fastcall hkUpdateParallel(uint8_t* manager, void* jobs, void* context, uint32_t first, uint32_t count, uint32_t threads) {
+    CheckLists(manager, first, count);
+    return oUpdateParallel(manager, jobs, context, first, count, threads);
+}
+
+using FreeRecords_t = uintptr_t(__fastcall*)(uint8_t* list);
+FreeRecords_t oFreeRecords;
+
+// NetEnemyManager: +0x08 state (0 = no table), +0x10 table of 255 entries of 24 bytes, +0x78 the network lock (a critical
+// section: slot 2 enters, slot 4 leaves). Entry: +0x0A bit 0 valid, +0x10 record. The game skips entries without that bit.
+int DropFreedRecords(uint8_t* sync, uintptr_t lo, uintptr_t hi) {
+    if (!sync || !*reinterpret_cast<const int32_t*>(sync + 0x08)) return 0;
+    void* lock = *reinterpret_cast<void**>(sync + 0x78);
+    void** vt = *reinterpret_cast<void***>(lock);
+    int dropped = 0;
+    reinterpret_cast<int(__fastcall*)(void*, int32_t)>(vt[2])(lock, -1);
+    if (uint8_t* e = *reinterpret_cast<uint8_t**>(sync + 0x10)) {
+        for (int i = 0; i < 255; ++i, e += 24) {
+            auto& record = *reinterpret_cast<uintptr_t*>(e + 0x10);
+            if (record < lo || record >= hi) continue;
+            record = 0;
+            e[0x0A] &= ~1;
+            ++dropped;
+        }
+    }
+    reinterpret_cast<int(__fastcall*)(void*)>(vt[4])(lock);
+    return dropped;
+}
+
+uintptr_t __fastcall hkFreeRecords(uint8_t* list) {
+    const uintptr_t records = *reinterpret_cast<const uintptr_t*>(list + 0x18);
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(list + 0x20);
+    auto* holder = *reinterpret_cast<uint8_t**>(game::Addr(game::kNetHolder));
+    if (records && count && holder) {
+        const int n = DropFreedRecords(*reinterpret_cast<uint8_t**>(holder + 0x28), records, records + uintptr_t{count} * 0xA0);
+        if (n) KLOG_INFO("guard: an area with %d synced enemies was unloaded during a session: their network links were dropped", n);
+    }
+    return oFreeRecords(list);
 }
 
 }  // namespace
@@ -527,18 +398,19 @@ bool Install() {
         KLOG_INFO("heapwatch: only %zu vtables found in the exe, not watching", g_vtables.size());
         return false;
     }
-    if (!AddVectoredExceptionHandler(1, &OnException)) {
-        KLOG_INFO("heapwatch: could not add the watchpoint handler, not watching");
-        return false;
-    }
     g_ready = true;
-    if (hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kUpdateLists)), reinterpret_cast<void*>(&hkUpdateLists),
-                           reinterpret_cast<void**>(&oUpdateLists), "entity update lists"))
+    bool guard = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kUpdateLists)), reinterpret_cast<void*>(&hkUpdateLists),
+                                    reinterpret_cast<void**>(&oUpdateLists), "entity update lists");
+    guard = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kUpdateListsParallel)), reinterpret_cast<void*>(&hkUpdateParallel),
+                               reinterpret_cast<void**>(&oUpdateParallel), "entity update lists (workers)") && guard;
+    guard = hooks::HookAddress(reinterpret_cast<void*>(game::Addr(game::kFreeEnemyRecords)), reinterpret_cast<void*>(&hkFreeRecords),
+                               reinterpret_cast<void**>(&oFreeRecords), "free enemy records") && guard;
+    if (guard)
         KLOG_INFO("guard: the entity update lists are checked before each update (objects that are gone are unlinked)");
     KLOG_INFO("heapwatch: %zu vtables indexed; once this game hosts a session, it scans the loaded areas' heaps (up to %zu KB and %.2f ms per "
               "frame) for vtable pointers off by +0x10000 (the stray write behind the map object crashes)",
               g_vtables.size(), kBudget >> 10, kMaxMs);
-    return true;
+    return guard;
 }
 
 void Tick(bool hosting) {
@@ -559,7 +431,6 @@ void Tick(bool hosting) {
     } else {
         Scan();
     }
-    DrainHits();
     static uint64_t next = GetTickCount64() + 60000;
     if (GetTickCount64() >= next) {
         next = GetTickCount64() + 60000;

@@ -33,8 +33,8 @@ uint64_t RequestLobbyList(const char* key1, const char* value1, const char* key2
 int LobbyListResult(uint64_t call, uint32_t& count);
 uint64_t LobbyByIndex(int index);  // valid after LobbyListResult returned 1
 
-// Kindred's own P2P channel (the game uses 0); reliable sends.
-bool SendP2P(uint64_t to, const void* data, uint32_t size, int channel);
+// Kindred's own P2P channel (the game uses 0). Not reliable = dropped if there is no open connection, so it never opens one.
+bool SendP2P(uint64_t to, const void* data, uint32_t size, int channel, bool reliable = true);
 bool ReadP2P(void* out, uint32_t cap, uint32_t& size, uint64_t& from, int channel);  // false if nothing waits
 bool AcceptP2P(uint64_t remote);
 

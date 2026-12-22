@@ -3,7 +3,8 @@
 
 namespace kindred::heapwatch {
 
-bool Install();  // builds the vtable index from the exe's RTTI and adds the watchpoint handler
+bool Install();  // builds the vtable index from the exe's RTTI, adds the update-list guard and the fix for the stray write;
+                 // false if a guard or the fix isn't there
 void Tick(bool hosting);  // game thread, every frame; scans only once this game has hosted a session
 
 }  // namespace kindred::heapwatch

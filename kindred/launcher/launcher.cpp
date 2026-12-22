@@ -57,8 +57,11 @@ bool Inject(HANDLE process, const std::wstring& dllPath) {
             reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW")));
         if (HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remote, 0, nullptr)) {
             DWORD code = 0;
-            ok = WaitForSingleObject(thread, 30000) == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code) && code != 0;
+            const DWORD wait = WaitForSingleObject(thread, 30000);
+            ok = wait == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code) && code != 0;
             CloseHandle(thread);
+            // The loader may still need the path until the caller closes the game.
+            if (wait != WAIT_OBJECT_0) return false;
         }
     }
     VirtualFreeEx(process, remote, 0, MEM_RELEASE);
@@ -102,9 +105,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
 
     const std::wstring eventName = L"Local\\KindredReady_" + std::to_wstring(pi.dwProcessId);
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+    const DWORD eventError = GetLastError();
 
     int result = 1;
-    if (!ready || !Inject(pi.hProcess, dll)) {
+    if (!ready || eventError == ERROR_ALREADY_EXISTS) {
+        TerminateProcess(pi.hProcess, 1);
+        Error(L"Could not create the Kindred ready event (error " + std::to_wstring(eventError) + L").");
+    } else if (!Inject(pi.hProcess, dll)) {
         TerminateProcess(pi.hProcess, 1);
         Error(L"Could not load kindred\\kindred.dll into the game. It's missing, or antivirus blocked it.");
     } else {
@@ -112,9 +119,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         HANDLE waits[2] = {ready, pi.hProcess};
         const DWORD r = WaitForMultipleObjects(2, waits, FALSE, 120000);
         if (r == WAIT_OBJECT_0) {
-            ResumeThread(pi.hThread);
-            Log(L"Kindred is active; game resumed (pid " + std::to_wstring(pi.dwProcessId) + L")");
-            result = 0;
+            if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+                const DWORD error = GetLastError();
+                TerminateProcess(pi.hProcess, 1);
+                Error(L"Could not resume DarkSoulsII.exe (error " + std::to_wstring(error) + L").");
+            } else {
+                Log(L"Kindred is active; game resumed (pid " + std::to_wstring(pi.dwProcessId) + L")");
+                result = 0;
+            }
         } else {
             if (r != WAIT_OBJECT_0 + 1) TerminateProcess(pi.hProcess, 1);
             Error(L"Kindred did not finish starting, so the game was closed.\n\nDetails are in Game\\kindred\\kindred.log.");

@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -22,9 +24,12 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "notice.h"
 #include "observe.h"
+#include "protocol.h"
 #include "rules.h"
 #include "steam.h"
+#include "travel.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -52,6 +57,9 @@ using StreamWrite_t = size_t (*)(void* stream, const void* src, size_t n);
 using GuestValues_t = void* (*)(void* out, uint32_t signType, uint32_t flag1, uint8_t flag2);
 using GuestFactory_t = int (*)(void* mgr, void* sessionInfo, void* guestValues, uint32_t extra);
 using HostFactory_t = char (*)(void* mgr, const char* guestId, void* summon, void* position);
+using SlotFree_t = bool (*)(void* context, uint8_t signType);
+using NoPenalty_t = bool (*)(void* penalties, const uint8_t* signType, bool, bool);
+using MayAccept_t = bool (*)(void* mgr, const void* request);
 using JoinWithKey_t = char (*)(void* netSessionManager, void* sessionInfo);
 using GuestEndRequest_t = void (*)(void* ctrl, uint32_t reason);
 using LeaveSession_t = void (*)(void* netSessionManager);
@@ -67,6 +75,9 @@ constexpr size_t kInfoValues = 0xA8;
 constexpr size_t kInfoMaxBytes = 163;
 // Guesses until the two-player test confirms them (docs/re-map.md).
 constexpr uint32_t kWhiteSign = 1;
+// Host controller: state at +0x150. 18 = ending; its constructor sets it when it rejects the guest (exe+0x2BC3F0).
+constexpr size_t kAcceptState = 0x150;
+constexpr uint32_t kAcceptEnding = 18;
 
 RunCallbacks_t oRunCallbacks;
 ResultRun_t oCreated[2];
@@ -80,20 +91,33 @@ P2PPeer_t oP2PAccept;
 P2PPeer_t oP2PClose;
 GuestEvent_t oGuestEvent;
 CallbackRun_t oChatUpdate[2], oP2PRequest[2], oP2PFail[2];
+bool g_hostStarting = false;
+bool g_guest = false;           // guest controller created, including while lobby entry is pending
 uint64_t g_joinedLobby = 0;    // lobby the guest entered
 
 uint64_t g_publishAt = 0;      // tick count at which to log the host's session info
+uint64_t g_openBy = 0;         // the player is told when the session isn't open by then
 uint64_t g_hostLobby = 0;      // our hosted lobby, 0 = not hosting
-uint64_t g_nextPoll = 0;
-std::set<uint64_t> g_accepted; // guests the host controller was created for
+uint64_t g_nextPoll = 0, g_nextAccept = 0, g_lastAttempt = 0;
+std::set<uint64_t> g_accepted, g_refused;
+rules::SessionActivity g_activity;
 
 // Password mode (kindred.ini [session] password). Lobby data keys and Kindred's own P2P channel (the game uses 0).
 constexpr char kKeyVersion[] = "kc_ver", kKeyTag[] = "kc_tag", kKeyFingerprint[] = "kc_fp", kKeyInfo[] = "kc_info";
 constexpr int kProofChannel = 7;
 constexpr size_t kProofBytes = 16;
-// World messages on the same channel (5 bytes, so never mistaken for a 16-byte proof): "KCW1" + type.
-constexpr char kWorldMagic[4] = {'K', 'C', 'W', '1'};
-constexpr uint8_t kWorldRested = 1;  // guest -> host: I rested at a bonfire, reset the world
+// Kindred's messages (protocol.h) use the same channel; none is 16 bytes long, so they can't be mistaken for a proof.
+uint32_t g_epoch = 0;           // random number of this host session; a guest learns it from the host's Welcome
+uint64_t g_host = 0;            // guest: the host we joined (Steam moves lobby ownership when the owner leaves)
+std::set<uint64_t> g_welcomed;  // host: guests whose Hello was answered
+struct Seen {
+    protocol::Player player;
+    uint64_t at = 0;
+};
+std::map<uint64_t, Seen> g_players;  // the other players' last State
+uint64_t g_enteredAt = 0, g_nextHello = 0, g_apartSince = 0, g_nextApartNotice = 0;
+bool g_noAnswerShown = false;
+bool g_disabled = false;
 std::string g_tag;              // published password tag: hash of the password, never the password
 std::set<uint64_t> g_verified;  // host: guests whose password proof matched
 std::set<uint64_t> g_waiting;   // host: guests told to be waiting for a proof (logged once)
@@ -162,11 +186,49 @@ void ClearOfflineFlag(void* mgr, const char* who) {
 
 std::atomic<bool> g_coopActive{false};
 
-void KeepOnline() {
+bool HasController(void* mgr) {
+    return mgr && (Read<void*>(mgr, 0x40) || Read<void*>(mgr, 0x48) != Read<void*>(mgr, 0x50));
+}
+
+void ClearSession() {
+    g_hostStarting = g_guest = false;
+    g_hostLobby = g_publishAt = g_joinedLobby = g_lastAttempt = g_nextAccept = 0;
+    g_accepted.clear();
+    g_refused.clear();
+    g_verified.clear();
+    g_waiting.clear();
+    g_listCall = g_listDeadline = 0;
+    g_proofLobby = g_nextProof = 0;
+    g_proofSends = 0;
+    g_activity = {};
+    g_openBy = 0;
+    g_epoch = 0;  // an invite stays: it may have been accepted while the old session was ending
+    g_host = 0;
+    g_welcomed.clear();
+    g_players.clear();
+    g_enteredAt = g_nextHello = g_apartSince = g_nextApartNotice = 0;
+    g_noAnswerShown = false;
+    events::SessionOver();
+}
+
+void KeepOnline(uint64_t now) {
     void* mgr = MultiplayManager();
-    const bool active = mgr && (Read<void*>(mgr, 0x40) || Read<void*>(mgr, 0x48) != Read<void*>(mgr, 0x50));
-    g_coopActive = active;
-    if (active) ClearOfflineFlag(mgr, "session");
+    const bool controller = HasController(mgr);
+    g_coopActive = controller;
+    if (controller) ClearOfflineFlag(mgr, "session");
+
+    if (!g_hostLobby && !g_guest) return;
+    void* nsm = NetSessionManager();
+    if (g_activity.Ended(controller || (nsm && Read<uint32_t>(nsm, 0xA4) != 0), now)) {
+        KLOG_INFO("session: idle for 3 seconds after activity, clearing session");
+        ClearSession();
+        notice::Show("The co-op session has ended.");
+    }
+}
+
+bool Busy(void* nsm) {
+    return g_hostStarting || g_hostLobby || g_guest || !nsm || Read<uint32_t>(nsm, 0xA4) != 0 ||
+           HasController(MultiplayManager());
 }
 
 // --- Password mode helpers
@@ -193,15 +255,18 @@ std::vector<uint8_t> Proof(uint64_t lobby, uint64_t guest) {
     return std::vector<uint8_t>(h, h + kProofBytes);
 }
 
-// F9/F10 refuse when co-op can't work at all in this game.
+// F9/F10 and invites refuse when co-op can't work at all in this game.
 bool Blocked(const char* key) {
     const std::string conflict = compat::Conflict();
-    if (!conflict.empty()) KLOG_INFO("%s: %s", key, conflict.c_str());
-    else if (compat::NetworkBlocked()) KLOG_INFO("%s: modengine.ini blocks network access (blockNetworkAccess=1); set it to 0", key);
+    if (g_disabled) notice::Refused("Co-op is off for this run. Details are in kindred.log.");
+    else if (!conflict.empty()) notice::Refused(conflict + ".");
+    else if (compat::NetworkBlocked()) notice::Refused("Mod Engine blocks the network. Set blockNetworkAccess=0 in modengine.ini.");
     else return false;
-    MessageBeep(MB_ICONHAND);
+    KLOG_INFO("%s: refused", key);
     return true;
 }
+
+std::string LeaveKey() { return "F" + std::to_string(config::Get().leaveKey - 0x6F); }
 
 // --- Host
 
@@ -210,20 +275,24 @@ void HostCreate() {
     if (Blocked("F9")) return;
     void* nsm = NetSessionManager();
     if (!nsm) {
-        KLOG_INFO("F9: the game's session manager doesn't exist yet; load a character first");
-        MessageBeep(MB_ICONHAND);
-        return;
+        KLOG_INFO("F9: the game's session manager doesn't exist yet");
+        return notice::Refused("Load a character first, then host.");
     }
-    if (const uint32_t hj = Read<uint32_t>(nsm, 0xA4)) {
-        // A second session would leave the first one's session object alive, competing for the same packets (test 9).
-        KLOG_INFO("F9: already hosting or joining (host/join %u); leave first (leave key) or restart the game", hj);
-        MessageBeep(MB_ICONHAND);
-        return;
+    if (!observe::WorldSettled()) {  // the session manager already exists at the title screen
+        KLOG_INFO("F9: no character loaded, or still loading");
+        return notice::Refused("Load a character first, then host.");
+    }
+    if (g_listCall || g_invite || Busy(nsm)) {
+        // A second session would compete for the same packets (test 9).
+        KLOG_INFO("F9: already hosting or joining, or a search or invite is pending. Use the leave key first");
+        return notice::Refused("You're already in a session or joining one. Press " + LeaveKey() + " first.");
     }
     const auto create = Fn<CreateHostSession_t>(game::kCreateHostSession);
     const bool started = create(nsm, 0) != 0;
+    g_hostStarting = started;
+    if (started) g_openBy = GetTickCount64() + 30000;
     KLOG_INFO("F9: create host session -> %s", started ? "started" : "refused by the game");
-    if (!started) MessageBeep(MB_ICONHAND);
+    if (!started) notice::Refused("The game couldn't start a session. Try again in a moment.");
 }
 
 // Logs the host's session info as a line the guest pastes into kindred.ini.
@@ -233,12 +302,12 @@ void PublishSessionInfo() {
         g_publishAt = GetTickCount64() + 1500;
         return;
     }
+    g_openBy = 0;
     void* nsm = NetSessionManager();
     void* session = nsm ? Read<void*>(nsm, 0x10) : nullptr;
     if (!IsVtable(session, game::kVtSteamSessionLight)) {
         KLOG_INFO("host: no Steam session object at NetSessionManager+0x10");
-        MessageBeep(MB_ICONHAND);
-        return;
+        return notice::Refused("Couldn't open the session. Press " + LeaveKey() + ", then host again.");
     }
     alignas(16) uint8_t info[0x100] = {};
     Fn<SearchResultCtor_t>(game::kSearchResultCtor)(info);
@@ -254,31 +323,35 @@ void PublishSessionInfo() {
     Fn<SearchResultDtor_t>(game::kSearchResultDtor)(info);
     if (!len) {
         KLOG_INFO("host: could not write the session info");
-        MessageBeep(MB_ICONHAND);
-        return;
+        return notice::Refused("Couldn't open the session. Press " + LeaveKey() + ", then host again.");
     }
     KLOG_INFO("HOST: send your guest this line for the [session] section of kindred.ini:");
     KLOG_INFO("join = %s", Hex(bytes, len).c_str());
+    const bool limited = steam::SetLobbyMemberLimit(g_hostLobby, 1 + config::Get().maxGuests);
     if (PasswordMode()) {
         // Guests with the same password find this lobby by its tag; the session info is what the join line holds.
         const std::string fp = compat::Fingerprint();
-        const bool ok = steam::SetLobbyMemberLimit(g_hostLobby, 1 + config::Get().maxGuests) &&
-                        steam::SetLobbyData(g_hostLobby, kKeyVersion, config::kVersion) &&
+        const bool ok = limited && steam::SetLobbyData(g_hostLobby, kKeyVersion, config::kVersion) &&
                         steam::SetLobbyData(g_hostLobby, kKeyTag, g_tag.c_str()) &&
                         steam::SetLobbyData(g_hostLobby, kKeyFingerprint, fp.c_str()) &&
                         steam::SetLobbyData(g_hostLobby, kKeyInfo, Hex(bytes, len).c_str());
         KLOG_INFO("HOST: lobby %llu %s for guests with the same password (version %s, mod files %s, up to %d guests)",
                   static_cast<unsigned long long>(g_hostLobby), ok ? "published" : "NOT published (Steam refused)",
                   config::kVersion, fp.c_str(), config::Get().maxGuests);
-        if (!ok) return (void)MessageBeep(MB_ICONHAND);
+        if (!ok) return notice::Refused("Steam couldn't publish the session. Press " + LeaveKey() + ", then host again.");
+    } else if (!limited) {
+        KLOG_INFO("host: Steam refused the lobby member limit");
+        return notice::Refused("Couldn't open the session. Press " + LeaveKey() + ", then host again.");
     }
     MessageBeep(MB_OK);
+    notice::Show(PasswordMode() ? "Your session is open. Friends can join now."
+                                : "Your session is open. Send the join line in kindred.log to your friends.");
 }
 
 // Creates the host controller for a guest who entered our lobby (what the server's summon reply normally does).
-void AcceptGuest(uint64_t guest) {
+bool AcceptGuest(uint64_t guest) {
     void* mgr = MultiplayManager();
-    if (!mgr) return;
+    if (!mgr) return false;
     char id[17];
     snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(guest));  // the network library's player-ID form
     struct Summon {
@@ -289,73 +362,104 @@ void AcceptGuest(uint64_t guest) {
         uint32_t flag;    // always 1 in the game
     } summon = {static_cast<uint8_t>(kWhiteSign), {}, 0, 0, 1};
     ClearOfflineFlag(mgr, "host");
-    const bool ok = Fn<HostFactory_t>(game::kHostFactory)(mgr, id, &summon, nullptr) != 0;
-    KLOG_INFO("host: guest %s entered the lobby -> host controller %s", id, ok ? "created" : "refused");
-    MessageBeep(ok ? MB_OK : MB_ICONHAND);
+    // Ask everything the controller's constructor asks. If it refuses, the factory still "succeeds", but with a controller
+    // that is already ending, and when the game removes the last one it closes the whole session.
+    const struct { uint32_t id; uint8_t signType; uint8_t pad[3]; uint32_t flag; } request = {summon.slot8, summon.signType, {}, summon.flag};
+    void* const svr = Read<void*>(Holder(), 0x30);  // mgr exists, so the holder does too
+    void* const penalties = svr ? Read<void*>(svr, 0x68) : nullptr;
+    const bool noPenalty = penalties && Fn<NoPenalty_t>(game::kNoPenalty)(penalties, &summon.signType, false, false);
+    bool ok = noPenalty && Read<void*>(mgr, 0x28) && Read<void*>(mgr, 0x38) &&
+              Fn<SlotFree_t>(game::kSlotFree)(static_cast<char*>(mgr) + 0x18, summon.signType) &&
+              Fn<MayAccept_t>(game::kMayAccept)(mgr, &request) &&
+              Fn<HostFactory_t>(game::kHostFactory)(mgr, id, &summon, nullptr) != 0;
+    if (ok) {  // should not refuse any more; the new controller is the last one in the list
+        void** const end = Read<void**>(mgr, 0x50);
+        void* const ctrl = end != Read<void**>(mgr, 0x48) ? end[-1] : nullptr;
+        if (IsVtable(ctrl, game::kVtAcceptCtrl) && Read<uint32_t>(ctrl, kAcceptState) == kAcceptEnding) {
+            KLOG_INFO("host: the game rejected guest %s (reason %u)", id, Read<uint32_t>(ctrl, 0x198));
+            g_nextAccept = GetTickCount64() + 10000;  // each attempt makes a controller the game must clean up: don't hurry
+            ok = false;
+        }
+    }
+    if (ok || g_refused.insert(guest).second) {
+        const void* mode = Read<void*>(mgr, 0x38);  // slot rules of the area we are in; 2 and 12 allow no guests
+        KLOG_INFO("host: guest %s -> host controller %s (slot mode %d%s)", id, ok ? "created" : "refused, will retry",
+                  mode ? Read<int32_t>(mode, 0x0C) : -1, noPenalty ? "" : ", multiplayer penalty or area block");
+        if (ok) {
+            MessageBeep(MB_OK);
+            notice::Show("A player is joining.");
+        } else {
+            notice::Refused(noPenalty ? "The game can't let another player in here yet. Trying again."
+                                      : "The game doesn't allow this character co-op right now. If that doesn't change, use a Bone of Order.");
+        }
+    }
+    return ok;
 }
 
 void PollLobby() {
     if (!g_hostLobby) return;
     const uint64_t owner = steam::LobbyOwner(g_hostLobby);
-    const int members = steam::LobbyMemberCount(g_hostLobby);
-    for (int i = 0; i < members && i < 16; ++i) {
-        const uint64_t m = steam::LobbyMember(g_hostLobby, i);
-        if (!m || m == owner || g_accepted.count(m)) continue;
-        // Password mode: the game's host controller only for guests who proved the password (ReadProofs).
-        if (PasswordMode() && !g_verified.count(m)) {
+    const int count = steam::LobbyMemberCount(g_hostLobby);
+    if (!owner || count < 0 || count > 16) return;
+    std::set<uint64_t> members;
+    for (int i = 0; i < count; ++i) {
+        const uint64_t member = steam::LobbyMember(g_hostLobby, i);
+        if (!member) return;  // don't forget accepted guests on a partial read
+        if (member != owner) members.insert(member);
+    }
+    for (auto* guests : {&g_accepted, &g_verified, &g_waiting, &g_refused, &g_welcomed})
+        rules::RemoveDeparted(*guests, members);
+    for (auto it = g_players.begin(); it != g_players.end();) it = members.count(it->first) ? std::next(it) : g_players.erase(it);
+    if (PasswordMode()) {
+        for (auto it = members.begin(); it != members.end();) {
+            const uint64_t m = *it;
+            if (g_verified.count(m)) { ++it; continue; }
             if (g_waiting.insert(m).second) {
                 steam::AcceptP2P(m);  // so their proof gets through even if the game hasn't accepted them yet
                 KLOG_INFO("host: %016llx entered the lobby; waiting for their password proof", static_cast<unsigned long long>(m));
             }
-            continue;
+            it = members.erase(it);
         }
-        g_accepted.insert(m);
-        AcceptGuest(m);
     }
-}
-
-// Host: Kindred's channel (bounded per frame): world messages from accepted guests, and password proofs.
-void ReadKindredChannel() {
-    uint8_t buf[64];
-    for (int i = 0; i < 16; ++i) {
-        uint32_t size = 0;
-        uint64_t from = 0;
-        if (!steam::ReadP2P(buf, sizeof(buf), size, from, kProofChannel)) return;
-        if (size == 5 && std::memcmp(buf, kWorldMagic, 4) == 0) {
-            const bool known = g_accepted.count(from) != 0;
-            KLOG_INFO("host: world message %u from %016llx%s", unsigned(buf[4]), static_cast<unsigned long long>(from),
-                      known ? "" : " (not one of our guests: ignored)");
-            if (known && buf[4] == kWorldRested && CoopActive()) events::WorldResetFromGuest();
-            continue;
+    if (GetTickCount64() < g_nextAccept) return;
+    const uint64_t next = rules::NextGuest(members, g_accepted, g_lastAttempt);
+    static uint64_t held = 0;
+    if (next && (!observe::WorldSettled() || travel::Pending())) {  // a load with a guest arriving is a crash risk
+        if (held != next) {
+            KLOG_INFO("host: a guest waits until this game has finished loading or travelling");
+            notice::Show("A player joins as soon as your game has finished loading.");
         }
-        if (!PasswordMode() || !g_hostLobby || g_verified.count(from)) continue;
-        const std::vector<uint8_t> want = Proof(g_hostLobby, from);
-        const bool ok = size == kProofBytes && std::memcmp(buf, want.data(), kProofBytes) == 0;
-        KLOG_INFO("host: password proof from %016llx %s", static_cast<unsigned long long>(from),
-                  ok ? "OK" : "WRONG (different password); not letting them in");
-        if (ok) g_verified.insert(from);
+        held = next;
+        return;
+    }
+    held = 0;
+    g_lastAttempt = next;
+    if (g_lastAttempt && AcceptGuest(g_lastAttempt)) {
+        g_accepted.insert(g_lastAttempt);
+        g_refused.erase(g_lastAttempt);
     }
 }
 
 // --- Guest
 
 // Feeds a host's session info to the game's guest factory: the test12 join, unchanged. `who` labels the log lines.
-void JoinWithInfo(const std::vector<uint8_t>& bytes, const char* who) {
+bool JoinWithInfo(const std::vector<uint8_t>& bytes, const char* who) {
     void* mgr = MultiplayManager();
+    if (Busy(NetSessionManager())) {
+        KLOG_INFO("%s: session manager unavailable or already hosting or joining", who);
+        notice::Refused("You're already in a session, or no character is loaded.");
+        return false;
+    }
     if (bytes.size() < 16 || bytes.size() > kInfoMaxBytes || !mgr) {
         KLOG_INFO("%s: no usable session info (%zu bytes)%s", who, bytes.size(), mgr ? "" : ", or no session manager yet");
-        MessageBeep(MB_ICONHAND);
-        return;
+        notice::Refused(mgr ? "The host's join line is incomplete. Copy the whole line again." : "Load a character first, then join.");
+        return false;
     }
     alignas(16) uint8_t info[0x100] = {};
     Fn<SearchResultCtor_t>(game::kSearchResultCtor)(info);
     const uint8_t* range[2] = {bytes.data(), bytes.data() + bytes.size()};
     bool ok = Fn<ReadSessionInfo_t>(game::kReadSessionInfo)(info, range, 0) != 0;
     KLOG_INFO("%s: session info read %s (%zu bytes)", who, ok ? "ok" : "FAILED", bytes.size());
-    if (ok && (Read<void*>(mgr, 0x40) || Read<void*>(mgr, 0x48) != Read<void*>(mgr, 0x50))) {
-        KLOG_INFO("%s: a co-op controller is already active, not starting another", who);
-        ok = false;
-    }
     if (ok) {
         ClearOfflineFlag(mgr, who);
         alignas(16) uint8_t values[0x40] = {};
@@ -363,10 +467,18 @@ void JoinWithInfo(const std::vector<uint8_t>& bytes, const char* who) {
         Fn<GuestFactory_t>(game::kGuestFactory)(mgr, info, values, 0);
         void* ctrl = Read<void*>(mgr, 0x40);
         ok = ctrl != nullptr;
+        g_guest = ok;
+        if (ok) g_listCall = g_invite = 0;  // another pending result must not start a second join
         KLOG_INFO("%s: guest controller %s %p", who, ok ? "created" : "NOT created", ctrl);
     }
     Fn<SearchResultDtor_t>(game::kSearchResultDtor)(info);  // the factory keeps its own copy
-    MessageBeep(ok ? MB_OK : MB_ICONHAND);
+    if (ok) {
+        MessageBeep(MB_OK);
+        notice::Show("Joining the host's world.");
+    } else {
+        notice::Refused("The game couldn't join. Try again in a moment.");
+    }
+    return ok;
 }
 
 // Password mode: checks a host's lobby data and joins it. False (logged) if it isn't usable.
@@ -374,16 +486,22 @@ bool TryLobby(uint64_t lobby, const char* who) {
     const std::string version = steam::LobbyData(lobby, kKeyVersion), tag = steam::LobbyData(lobby, kKeyTag);
     const std::string fp = steam::LobbyData(lobby, kKeyFingerprint), info = steam::LobbyData(lobby, kKeyInfo);
     const unsigned long long id = lobby;
-    if (info.empty()) KLOG_INFO("%s: lobby %llu has no Kindred session info (is the host in password mode?)", who, id);
-    else if (version != config::kVersion) KLOG_INFO("%s: lobby %llu runs Kindred %s, you run %s", who, id, version.c_str(), config::kVersion);
-    else if (tag != g_tag) KLOG_INFO("%s: lobby %llu uses a different password", who, id);
-    else if (config::Get().requireSameContent && fp != compat::Fingerprint())
-        KLOG_INFO("%s: lobby %llu has different mod files (host %s, you %s); [compat] require_same_content = false joins anyway",
+    if (info.empty()) {
+        KLOG_INFO("%s: lobby %llu has no Kindred session info (is the host in password mode?)", who, id);
+        notice::Refused("That lobby isn't an open Kindred session.");
+    } else if (version != config::kVersion) {
+        KLOG_INFO("%s: lobby %llu runs Kindred %s, you run %s", who, id, version.c_str(), config::kVersion);
+        notice::Refused("The host has a different Kindred version. Install the same one.");
+    } else if (tag != g_tag) {
+        KLOG_INFO("%s: lobby %llu uses a different password", who, id);
+        notice::Refused("The host uses a different password.");
+    } else if (config::Get().requireSameContent && fp != compat::Fingerprint()) {
+        KLOG_INFO("%s: lobby %llu has different mod files (host %s, you %s); [compat] require_same_content = 0 joins anyway",
                   who, id, fp.c_str(), compat::Fingerprint().c_str());
-    else {
+        notice::Refused("Your mod files differ from the host's. Install the same Seeker of Fire version.");
+    } else {
         KLOG_INFO("%s: joining lobby %llu", who, id);
-        JoinWithInfo(Unhex(info), who);
-        return true;
+        return JoinWithInfo(Unhex(info), who);
     }
     return false;
 }
@@ -391,22 +509,31 @@ bool TryLobby(uint64_t lobby, const char* who) {
 void Join() {
     KLOG_INFO("F10: join (thread %lu)", GetCurrentThreadId());
     if (Blocked("F10")) return;
+    if (!observe::WorldSettled()) {
+        KLOG_INFO("F10: no character loaded, or still loading");
+        return notice::Refused("Load a character first, then join.");
+    }
+    if (Busy(NetSessionManager())) {
+        KLOG_INFO("F10: session manager unavailable or already hosting or joining");
+        return notice::Refused(NetSessionManager() ? "You're already in a session or joining one. Press " + LeaveKey() + " first."
+                                                   : "Load a character first, then join.");
+    }
     const std::string line = config::ReadJoinLine();
-    if (!line.empty()) return JoinWithInfo(Unhex(line), "F10");  // a pasted join line always wins (test12)
+    if (!line.empty()) return (void)JoinWithInfo(Unhex(line), "F10");  // a pasted join line always wins (test12)
     if (!PasswordMode()) {
         KLOG_INFO("F10: no 'join =' line in kindred.ini and no password: paste the host's line, or set the host's password");
-        return (void)MessageBeep(MB_ICONHAND);
+        return notice::Refused("Set a password or paste the host's join line in kindred.ini first.");
     }
     if (!compat::Ready()) {
-        KLOG_INFO("F10: still fingerprinting your mod files; try again in a moment");
-        return (void)MessageBeep(MB_ICONHAND);
+        return notice::Refused("Still checking your mod files. Try again in a moment.");
     }
     if (g_listCall) return (void)KLOG_INFO("F10: a lobby search is already running");
     g_listCall = steam::RequestLobbyList(kKeyTag, g_tag.c_str(), kKeyVersion, config::kVersion);
     g_listDeadline = GetTickCount64() + 15000;
     KLOG_INFO("F10: %s for a host with your password (Kindred %s)", g_listCall ? "searching" : "Steam refused to search",
               config::kVersion);
-    if (!g_listCall) MessageBeep(MB_ICONHAND);
+    if (g_listCall) notice::Show("Looking for the host.");
+    else notice::Refused("Steam refused the search. Check that you're online.");
 }
 
 // Guest, password mode: the lobby search's answer. Joins the first lobby that passes TryLobby.
@@ -415,22 +542,23 @@ void PollSearch(uint64_t now) {
     uint32_t count = 0;
     const int r = steam::LobbyListResult(g_listCall, count);
     if (r == 0 && now < g_listDeadline) return;
+    if (r == 1 && !observe::WorldSettled()) return;  // joins after the loading screen
     g_listCall = 0;
     if (r != 1) {
         KLOG_INFO("F10: lobby search %s", r < 0 ? "failed" : "got no answer from Steam");
-        return (void)MessageBeep(MB_ICONHAND);
+        return notice::Refused("Steam didn't answer the search. Try again.");
     }
     KLOG_INFO("F10: %u lobby(s) with your password and version", count);
     for (uint32_t i = 0; i < count && i < 50; ++i)
         if (TryLobby(steam::LobbyByIndex(static_cast<int>(i)), "F10")) return;
-    KLOG_INFO("F10: no host to join (has the host pressed F9, with the same password and Kindred version?)");
-    MessageBeep(MB_ICONHAND);
+    if (!count) notice::Refused("No host found. Check that the host is waiting, with the same password and Kindred version.");
 }
 
 // Steam invite or "+connect_lobby": joined once a character is loaded and the game isn't in a session.
 void OnInvite(uint64_t lobby, uint64_t from) {
     KLOG_INFO("invite: %016llx invited you to lobby %llu", static_cast<unsigned long long>(from), static_cast<unsigned long long>(lobby));
     g_invite = lobby;
+    g_inviteNextRead = 0;
     g_inviteDeadline = GetTickCount64() + 600000;
     g_inviteRequested = false;
 }
@@ -442,10 +570,14 @@ void PollInvite(uint64_t now) {
         KLOG_INFO("invite: lobby %llu dropped (%s)", static_cast<unsigned long long>(g_invite),
                   PasswordMode() ? "expired" : "set the host's password in kindred.ini to use invites");
         g_invite = 0;
-        return (void)MessageBeep(MB_ICONHAND);
+        return notice::Refused(PasswordMode() ? "The invite expired." : "Set the host's password in kindred.ini to use invites.");
+    }
+    if (Blocked("invite")) {
+        g_invite = 0;
+        return;
     }
     void* nsm = NetSessionManager();
-    if (!nsm || Read<uint32_t>(nsm, 0xA0) != 5 || Read<uint32_t>(nsm, 0xA4) != 0 || !compat::Ready()) return;  // not yet
+    if (Busy(nsm) || Read<uint32_t>(nsm, 0xA0) != 5 || !compat::Ready() || !observe::WorldSettled()) return;
     if (!g_inviteRequested) {
         g_inviteRequested = true;
         g_inviteDeadline = now + 10000;  // the lobby's data should arrive within seconds now
@@ -455,11 +587,11 @@ void PollInvite(uint64_t now) {
     if (steam::LobbyData(g_invite, kKeyInfo).empty()) return;  // still waiting (until the deadline)
     const uint64_t lobby = g_invite;
     g_invite = 0;
-    if (!TryLobby(lobby, "invite")) MessageBeep(MB_ICONHAND);
+    TryLobby(lobby, "invite");
 }
 
-// Guest, password mode: proves the password to the host of the lobby the game entered (5 times, 2 s apart, in case
-// the host's game accepts the connection late).
+// Guest, password mode: proves the password to the host of the lobby the game entered (every 2 s for a minute or
+// until the host's Kindred answers, in case the host's game accepts the connection or sees the lobby change late).
 void SendProofs(uint64_t now) {
     if (!PasswordMode() || !g_joinedLobby) return;
     if (g_joinedLobby != g_proofLobby) {
@@ -467,29 +599,184 @@ void SendProofs(uint64_t now) {
         g_proofSends = 0;
         g_nextProof = now;
     }
-    if (g_proofSends >= 5 || now < g_nextProof) return;
+    if (g_epoch || g_proofSends >= 30 || now < g_nextProof) return;
     const uint64_t host = steam::LobbyOwner(g_proofLobby), me = steam::MySteamId();
     if (!host || !me || host == me) return;
     const std::vector<uint8_t> proof = Proof(g_proofLobby, me);
     const bool ok = steam::SendP2P(host, proof.data(), static_cast<uint32_t>(proof.size()), kProofChannel);
-    if (g_proofSends == 0 || !ok)
+    if (g_proofSends == 0)
         KLOG_INFO("guest: password proof to host %016llx %s", static_cast<unsigned long long>(host), ok ? "sent" : "NOT sent");
     ++g_proofSends;
     g_nextProof = now + 2000;
 }
 
-// Leave key: the game's own leave-session, only when the game shows a session.
+// --- Kindred's channel, both sides. Guests talk only to the host, who passes everyone's State on.
+
+bool SendTo(uint64_t to, protocol::Message m) {
+    m.epoch = g_epoch;
+    const std::vector<uint8_t> bytes = protocol::Encode(m);
+    return !bytes.empty() && steam::SendP2P(to, bytes.data(), static_cast<uint32_t>(bytes.size()), kProofChannel,
+                                            m.type != protocol::Type::State);  // the next State comes in a second
+}
+
+// Join-line mode has no version check before the join, so a difference is reported here; it doesn't end the session.
+void ShowResult(protocol::Result r, bool host) {
+    if (r == protocol::Result::OtherVersion)
+        notice::Refused(host ? "A player has a different Kindred version. Everyone needs the same one."
+                             : "The host has a different Kindred version. Everyone needs the same one.");
+    else if (r == protocol::Result::OtherFiles)
+        notice::Refused(host ? "A player has different mod files. This can crash the game." : "Your mod files differ from the host's. This can crash the game.");
+    else if (host) notice::Show("A player joined.");
+    else notice::Show("Connected to the host.");
+}
+
+protocol::Hello MyHello() {
+    // The fingerprint is 16 hex digits, or "none" (0).
+    return {protocol::Hash32(config::kVersion), std::strtoull(compat::Fingerprint().c_str(), nullptr, 16)};
+}
+
+void HostMessage(uint64_t from, const protocol::Message& m, uint64_t now) {
+    if (m.type == protocol::Type::Hello) {
+        if (!compat::Ready()) return;  // the guest asks again
+        const protocol::Hello mine = MyHello();
+        protocol::Message reply;
+        reply.type = protocol::Type::Welcome;
+        reply.result = m.hello.versionHash != mine.versionHash ? protocol::Result::OtherVersion
+                       : m.hello.contentHash != mine.contentHash ? protocol::Result::OtherFiles
+                                                                 : protocol::Result::Ok;
+        if (!SendTo(from, reply) || !g_welcomed.insert(from).second) return;  // not sent: the guest asks again
+        KLOG_INFO("host: hello from %016llx, result %u", static_cast<unsigned long long>(from), unsigned(reply.result));
+        ShowResult(reply.result, true);
+        return;
+    }
+    if (m.epoch != g_epoch) return;
+    if (m.type == protocol::Type::State && m.player.id == from) g_players[from] = {m.player, now};
+    if (m.type == protocol::Type::Rest) {
+        KLOG_INFO("host: %016llx rested", static_cast<unsigned long long>(from));
+        if (CoopActive()) events::WorldResetFromGuest();
+    }
+}
+
+void GuestMessage(const protocol::Message& m, uint64_t now) {
+    if (m.type == protocol::Type::Welcome && m.epoch != g_epoch) {
+        g_epoch = m.epoch;
+        KLOG_INFO("guest: welcome from the host, session %08x, result %u", g_epoch, unsigned(m.result));
+        ShowResult(m.result, false);
+    }
+    if (m.type == protocol::Type::State && m.epoch == g_epoch && m.player.id != steam::MySteamId() &&
+        (g_players.count(m.player.id) || g_players.size() < 5))
+        g_players[m.player.id] = {m.player, now};
+}
+
+void ReadKindredChannel(uint64_t now) {
+    uint8_t buf[protocol::kMaxBytes];
+    for (int i = 0; i < 16; ++i) {  // bounded per frame
+        uint32_t size = 0;
+        uint64_t from = 0;
+        if (!steam::ReadP2P(buf, sizeof(buf), size, from, kProofChannel)) return;
+        if (!g_hostLobby && !g_joinedLobby) continue;  // drop what an old session left behind
+        protocol::Message m;
+        if (size <= sizeof(buf) && protocol::Decode(buf, size, m)) {
+            if (g_hostLobby && g_accepted.count(from)) HostMessage(from, m, now);
+            else if (g_joinedLobby && from == g_host) GuestMessage(m, now);
+            continue;
+        }
+        if (!PasswordMode() || !g_hostLobby || size != kProofBytes || g_verified.count(from)) continue;
+        const std::vector<uint8_t> want = Proof(g_hostLobby, from);
+        const bool ok = std::memcmp(buf, want.data(), kProofBytes) == 0;
+        if (ok) g_verified.insert(from);
+        else if (!g_refused.insert(from).second) continue;  // already reported
+        KLOG_INFO("host: password proof from %016llx %s", static_cast<unsigned long long>(from),
+                  ok ? "OK" : "WRONG (different password); not letting them in");
+        if (!ok) notice::Refused("Someone tried to join with a different password.");
+    }
+}
+
+// Guest: introduces itself to the host until the host answers.
+void SendHello(uint64_t now) {
+    if (!g_joinedLobby || g_epoch || now < g_nextHello || !compat::Ready()) return;
+    g_nextHello = now + 2000;
+    if (!g_host) {
+        const uint64_t owner = steam::LobbyOwner(g_joinedLobby);
+        if (!owner || owner == steam::MySteamId()) return;
+        g_host = owner;
+    }
+    protocol::Message m;
+    m.type = protocol::Type::Hello;
+    m.hello = MyHello();
+    SendTo(g_host, m);
+    if (!g_noAnswerShown && now - g_enteredAt > 45000) {
+        g_noAnswerShown = true;
+        notice::Refused("The host hasn't let you in yet. Everyone needs the same password and Kindred version. " + LeaveKey() + " cancels.");
+    }
+}
+
+// Once a second: where this player is, and on the host also where the other guests are.
+void SendStates(uint64_t now) {
+    if (!g_epoch) return;
+    for (auto it = g_players.begin(); it != g_players.end();) it = now - it->second.at > 5000 ? g_players.erase(it) : std::next(it);
+    protocol::Message m;
+    m.type = protocol::Type::State;
+    m.player = observe::Here();
+    m.player.id = steam::MySteamId();
+    if (!m.player.id) return;
+    if (!g_hostLobby) return (void)SendTo(g_host, m);
+    for (uint64_t guest : g_welcomed) {
+        SendTo(guest, m);
+        for (const auto& [id, seen] : g_players) {
+            if (id == guest) continue;
+            protocol::Message other = m;
+            other.player = seen.player;
+            SendTo(guest, other);
+        }
+    }
+}
+
+// Warns when the players are spread over more areas than the game can keep loaded. Only a warning until a test shows
+// that these readings are right (verify in game).
+void CheckParty(uint64_t now) {
+    protocol::Player host = observe::Here();
+    std::vector<protocol::Player> guests;
+    for (const auto& [id, seen] : g_players)
+        if (id != g_host) guests.push_back(seen.player);
+    if (!g_hostLobby) {
+        const auto it = g_players.find(g_host);
+        if (it == g_players.end()) return;
+        guests.push_back(host);
+        host = it->second.player;
+    }
+    if (guests.empty() || rules::PartyTogether(host, guests)) {
+        g_apartSince = 0;
+        return;
+    }
+    if (!g_apartSince) g_apartSince = now;
+    if (now - g_apartSince < 3000 || now < g_nextApartNotice) return;
+    g_nextApartNotice = now + 30000;
+    auto loaded = [](const protocol::Player& p) {
+        std::string s;
+        char b[12];
+        for (uint32_t a : p.active)
+            if (a) snprintf(b, sizeof(b), " %08x", a), s += b;
+        return s;
+    };
+    KLOG_INFO("party: host in %08x (loaded%s)", host.area, loaded(host).c_str());
+    for (const auto& g : guests)
+        KLOG_INFO("party: guest in %08x (loaded%s)%s", g.area, loaded(g).c_str(), g.settled ? "" : " loading");
+    notice::Show("Your group is too far apart. Wait for each other, or the game may crash.");
+}
+
+// Call the game's leave function only when the game shows a session.
 void Leave() {
     KLOG_INFO("leave: pressed (thread %lu)", GetCurrentThreadId());
     void* nsm = NetSessionManager();
-    void* mgr = MultiplayManager();
-    const bool controller = mgr && (Read<void*>(mgr, 0x40) || Read<void*>(mgr, 0x48) != Read<void*>(mgr, 0x50));
-    if (!nsm || (Read<uint32_t>(nsm, 0xA4) == 0 && !controller)) return (void)KLOG_INFO("leave: the game shows no session");
-    Fn<LeaveSession_t>(game::kLeaveSession)(nsm);  // through our hook: logged as "session: leave requested from ..."
-    g_hostLobby = g_publishAt = g_joinedLobby = g_proofLobby = g_listCall = g_invite = 0;
-    g_accepted.clear();
-    g_verified.clear();
-    g_waiting.clear();
+    if (nsm && (Read<uint32_t>(nsm, 0xA4) != 0 || HasController(MultiplayManager()))) {
+        Fn<LeaveSession_t>(game::kLeaveSession)(nsm);
+        notice::Show("You left the session.");
+    } else {
+        notice::Show(g_invite || g_listCall ? "Search or invite cancelled." : "You're not in a session.");
+    }
+    ClearSession();
+    g_invite = 0;
     MessageBeep(MB_OK);
 }
 
@@ -766,6 +1053,27 @@ void OnSteamCallback(void* self, void* param) {
     if (!param) return;
     if (IsVtable(self, game::kVtCbLobbyChatUpdate)) {
         const uint32_t change = Read<uint32_t>(param, 24);  // 1 entered, 2 left, 4 disconnected, 8 kicked, 16 banned
+        if (g_joinedLobby && Read<uint64_t>(param, 0) == g_joinedLobby && (change & (2 | 4 | 8 | 16))) {
+            const uint64_t member = Read<uint64_t>(param, 8);
+            g_players.erase(member);
+            if (member == g_host) {  // nothing more to send; the game ends the session itself
+                g_epoch = 0;
+                g_host = 0;
+                g_players.clear();
+                g_nextHello = ~0ull;
+                g_proofSends = 30;
+            }
+        }
+        if (g_hostLobby && Read<uint64_t>(param, 0) == g_hostLobby && (change & (2 | 4 | 8 | 16))) {
+            // A member can leave and rejoin between two polls.
+            const uint64_t member = Read<uint64_t>(param, 8);
+            g_accepted.erase(member);
+            g_refused.erase(member);
+            g_verified.erase(member);
+            g_waiting.erase(member);
+            g_welcomed.erase(member);
+            g_players.erase(member);
+        }
         KLOG_INFO("steam event: lobby %llu, member %016llx changed (%u) by %016llx",
                   static_cast<unsigned long long>(Read<uint64_t>(param, 0)), static_cast<unsigned long long>(Read<uint64_t>(param, 8)),
                   change, static_cast<unsigned long long>(Read<uint64_t>(param, 16)));
@@ -852,13 +1160,12 @@ bool Pressed(int vk, bool& wasDown) {
 
 void hkRunCallbacks() {
     oRunCallbacks();
-    static bool announced = false, f8 = false, f9 = false, f10 = false, f11 = false, leave = false;
+    static bool announced = false, f8 = false, f9 = false, f10 = false, leave = false;
     static uint64_t relinkAt = 0;
     const config::Config& cfg = config::Get();
     if (!announced) {
         announced = true;
-        KLOG_INFO("session: Steam update running (thread %lu); F%d = host, F%d = join, F%d = leave, F11 = solo rules (on), "
-                  "F8 = log marker", GetCurrentThreadId(), cfg.hostKey - 0x6F, cfg.joinKey - 0x6F, cfg.leaveKey - 0x6F);
+        KLOG_INFO("session: Steam update running (thread %lu); F%d = host, F%d = join, F%d = leave, F8 = log marker", GetCurrentThreadId(), cfg.hostKey - 0x6F, cfg.joinKey - 0x6F, cfg.leaveKey - 0x6F);
         LogSteamIdentity();
         InstallP2PHooks();
         KLOG_INFO("session: Steam invites %s", steam::RegisterInviteHandler(&OnInvite) ? "on" : "unavailable");
@@ -868,13 +1175,17 @@ void hkRunCallbacks() {
     if (Pressed(cfg.hostKey, f9)) HostCreate();
     if (Pressed(cfg.joinKey, f10)) Join();
     if (Pressed(cfg.leaveKey, leave)) Leave();
-    if (Pressed(VK_F11, f11)) events::ToggleSoloRules();
     if (Pressed(VK_F8, f8)) {
         static int mark = 0;
         KLOG_INFO("F8: ---------- MARK %d ----------", ++mark);
         MessageBeep(MB_OK);
     }
     const uint64_t now = GetTickCount64();
+    if (g_openBy && now >= g_openBy) {
+        g_openBy = 0;
+        KLOG_INFO("host: the session isn't open after 30 s (%s)", g_hostStarting ? "no answer from Steam" : "mod files still being checked");
+        notice::Refused("Opening the session takes long. Wait, or press " + LeaveKey() + " and host again.");
+    }
     if (g_publishAt && now >= g_publishAt) {
         g_publishAt = 0;
         PublishSessionInfo();
@@ -886,18 +1197,17 @@ void hkRunCallbacks() {
     PollSearch(now);
     PollInvite(now);
     SendProofs(now);
-    if (g_hostLobby) ReadKindredChannel();
-    if (events::TakeRestNotice()) {  // guest: tell the host's Kindred to reset the world (Seamless rule)
-        const uint64_t host = g_joinedLobby ? steam::LobbyOwner(g_joinedLobby) : 0;
-        const uint8_t msg[5] = {'K', 'C', 'W', '1', kWorldRested};
-        const bool ok = host && host != steam::MySteamId() && steam::SendP2P(host, msg, sizeof(msg), kProofChannel);
-        KLOG_INFO("guest: rested at a bonfire -> asked the host %016llx to reset the world: %s",
-                  static_cast<unsigned long long>(host), ok ? "sent" : "NOT sent (no host known)");
+    ReadKindredChannel(now);
+    SendHello(now);
+    if (g_guest && g_epoch && events::TakeRestNotice()) {  // tell the host's Kindred to reset the world (Seamless rule)
+        protocol::Message m;
+        m.type = protocol::Type::Rest;
+        KLOG_INFO("guest: rested at a bonfire -> asked the host to reset the world: %s", SendTo(g_host, m) ? "sent" : "NOT sent");
     }
     observe::Tick(now);
     events::Tick();
     heapwatch::Tick(g_hostLobby != 0);
-    KeepOnline();
+    KeepOnline(now);
     LogChanges();
     static uint64_t nextWatch = 0, nextClock = 0;
     if (now >= nextWatch) {
@@ -907,6 +1217,8 @@ void hkRunCallbacks() {
     if (now >= g_nextPoll) {
         g_nextPoll = now + 1000;
         PollLobby();
+        SendStates(now);
+        CheckParty(now);
         static int totals = 0;
         if (++totals % 10 == 1) LogP2PTotals();
         LogP2PStates();
@@ -926,12 +1238,16 @@ void OnLobbyCreated(void* self, void* param, uint8_t ioFailure) {
     const uint64_t lobby = Read<uint64_t>(param, 8);  // LobbyCreated_t::m_ulSteamIDLobby
     KLOG_INFO("steam: lobby created, result %d%s, lobby %llu", result, ioFailure ? " (IO failure)" : "",
               static_cast<unsigned long long>(lobby));
-    if (result == 1) {
+    if (!g_hostStarting) return;  // leave key pressed while creation was pending
+    g_hostStarting = false;
+    if (result == 1 && !ioFailure) {
         g_hostLobby = lobby;
-        g_accepted.clear();
         g_publishAt = GetTickCount64() + 1500;  // let the game finish handling the new lobby first
+        BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&g_epoch), sizeof(g_epoch), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (!g_epoch) g_epoch = 1;  // 0 means "not known"
     } else {
-        MessageBeep(MB_ICONHAND);
+        g_openBy = 0;
+        notice::Refused("Steam couldn't create the session. Check that you're online.");
     }
 }
 
@@ -941,7 +1257,17 @@ void OnLobbyEnter(void* self, void* param, uint8_t ioFailure) {
     const uint32_t response = Read<uint32_t>(param, 16); // LobbyEnter_t::m_EChatRoomEnterResponse (1 = OK)
     KLOG_INFO("steam: lobby entered %llu, response %u%s, members %d", static_cast<unsigned long long>(lobby), response,
               ioFailure ? " (IO failure)" : "", steam::LobbyMemberCount(lobby));
-    if (response == 1 && lobby != g_hostLobby) g_joinedLobby = lobby;
+    if (g_guest && !ioFailure && response == 1 && lobby != g_hostLobby) {
+        g_joinedLobby = lobby;
+        g_enteredAt = GetTickCount64();
+        g_nextHello = g_enteredAt + 3000;  // the game's own handshake goes first
+        g_proofLobby = 0;  // restart proofs even on re-entry to the same lobby
+        const std::string tag = steam::LobbyData(lobby, kKeyTag);  // joined by join line: the host may still use a password
+        if (!tag.empty() && tag != g_tag) {
+            KLOG_INFO("guest: this host uses a password that isn't ours, so it won't let us in");
+            notice::Refused("The host uses a different password. Press " + LeaveKey() + ", set it in kindred.ini and restart the game.");
+        }
+    }
 }
 
 // Slot 0 is Run(param, ioFailure, call): the game only uses it when `call` is the one it is waiting for.
@@ -956,6 +1282,8 @@ void hkEnter1(void* s, void* p, uint8_t f, uint64_t c) { OnLobbyEnter(s, p, 0); 
 
 bool CoopActive() { return g_coopActive; }
 
+void Disable() { g_disabled = true; }
+
 bool Install() {
     if (!game::IsSupportedBuild()) {
         KLOG_INFO("session: DarkSoulsII.exe isn't version 1.03, co-op sessions are off");
@@ -965,6 +1293,14 @@ bool Install() {
         uint8_t h[32] = {};
         Sha256("kindred-tag\n" + config::Get().password, h);
         g_tag = Hex(h, 16);
+    }
+    if (config::Get().maxGuests > 3) {  // the game allows 3 of our sign type (2 in some areas); it has 5 slots
+        for (const uintptr_t rva : game::kSlotRules) {
+            auto* rule = reinterpret_cast<uint32_t*>(game::Addr(rva));
+            if ((rule[0] == 2 || rule[0] == 3) && (rule[1] & 4)) rule[0] = 5;
+            else KLOG_INFO("session: unexpected slot rule at exe+%llx, left alone", static_cast<unsigned long long>(rva));
+        }
+        KLOG_INFO("session: guest slots raised to 5 (untested with more than 1 guest)");
     }
     auto** created = reinterpret_cast<void**>(game::Addr(game::kVtLobbyCreated));
     auto** enter = reinterpret_cast<void**>(game::Addr(game::kVtLobbyEnter));

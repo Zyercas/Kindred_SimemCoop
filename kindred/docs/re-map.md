@@ -265,7 +265,7 @@ Function starts were checked against this exe's `.pdata`; behaviour is **verify 
 | Event flag set, session-gated | `exe+0x474A60` (also sends the flag over the game's network) | not used |
 | Event flag get | `exe+0x474230`; manager `[[GM+0x70]+0x20]`, buckets `+0x20 + 8*((id/10000*0x89)%31)` | not used |
 | Guest "everyone go home" | `exe+0x2C9220 (mgr, reason)` | observe |
-| Phantom return after boss | `exe+0x191BB0` | observe |
+| ~~Phantom return after boss~~ | `exe+0x191BB0` | wrong name: its only caller (`exe+0x44EF30`) is the event manager's start-up, which allocates the "event result" objects here. Hook removed 22 Dec 2026 |
 | World reset on rest | `exe+0x17FD70` | not used |
 
 RTTI names confirmed in the 1.03 exe (21 Dec 2026): `CCallResult<SteamSessionLight, LobbyCreated_t / LobbyEnter_t>` at
@@ -408,3 +408,32 @@ Loose EzState files: Seeker of Fire ships `ezstate/event_*.esd` and `talk_*.esd`
   Both times the guest had rested shortly before (the host's world reset) and the host had rested before travelling.
   `MapEntity+0x10` points at this manager. Test 23 checks every node before the update and unlinks dead ones.
 - Area owners' `+0x1E0` byte read 0 for loaded areas in test 20; the three active areas share one heap.
+## Static findings, 22 Dec 2026 (decompiled exe, not tested in game)
+
+- **Correction: `GM+0x38 -> +0x200` is not the list of loaded areas.** It is a cache of three area snapshots that a
+  visitor's game never updates. Loaded = area owner byte `+0x1E8` == 5 (`exe+0x3BCF30`). There is no limit of three.
+- Each game loads areas around its own local player only; the host does not load areas for guests. All areas share one heap.
+- Area teardown (`exe+0x3CC3A0`) neither sweeps the entity update lists nor tells `NetEnemyManager`.
+- Update list 9 is run by `exe+0x40D390` on worker threads, which the test 23 guard did not cover. Now hooked too.
+- The game's rest reset runs inside the event update (`exe+0x4503E0`); Kindred now runs a guest's rest reset there as well.
+- Host factory `exe+0x2C5F30` returns 1 even if the controller's constructor rejected the guest: controller state `+0x150` = 18,
+  reason `+0x198`. Free slot test: `exe+0x2C0700`(manager `+0x18`, sign type).
+- Guest limit for sign type 1: 3, or 2 in area mode 3, none in modes 2 and 12 (tables from `exe+0x10D81F0`, rules in `.data`).
+  Health and damage scaling clamp at 3 and 2 guests (`exe+0x1649B0`, `exe+0x31F370`); the co-op HP bars have room for 5.
+- `exe+0x191BB0` is not "phantom return after boss".
+- Journeys: all loads go through `GameManagerImp` method 8 (`exe+0x1C2A80`), also joins, going home and death, so nothing is refused
+  there. The local queue `[[GM+0x70]+0x70]` (state `+0x40`) is filled by `exe+0x184830`(queue, request; type at `+0x04`: 1 death, 2 bonfire,
+  3 script, 4 online, 5 item or spell, 6 New Game+). Refusal points: `exe+0xD5170`, `exe+0x1A48A0`, `exe+0xD81E0`.
+- `IsMultiPlay` (script command 140601) is asked by 33 of vanilla's event machines, 27 of them journeys that it refuses during a session;
+  none builds a fog wall. Our "always no" answer therefore also allows those journeys. Whether the fog depends on it: **verify in game**.
+- **The bit-16 writer:** `exe+0x517E70`, run on the host by `exe+0x517080` when the last guest leaves or the session ends. For each of
+  `NetEnemyManager`'s 255 entries it sets bit 0 of byte `record+0x42` through a saved pointer (records are 0xA0 bytes, 16-aligned, so: bit 16
+  of a dword). The table is built once, at the first update with two members (`exe+0x517BF0`), from the area the host is in. Leaving that area
+  frees the records (`exe+0x40DB30`) into the shared area heap and the table keeps the pointers. AiData and AiGroup packets (`exe+0x516C60`,
+  `exe+0x516E30`) write 8 bytes at `record+0x3C` and `+0x44` through them too, which can give test 21's vtable `0x00007FF700000000`.
+  Code read in the exe; that it caused the crashes of tests 13-21 is very likely, not shown in a log yet. Fix: `hkFreeRecords`
+  (heapwatch.cpp) drops the entries first. **Verify in game:** the log line "their network links were dropped", then no stray bits.
+- The heap scan only reports now: its repair could have changed healthy pointers (19 "Map vtable + 0x10000" addresses are texts the exe uses),
+  and the watchpoints have done their job. `exe+0x291C30` (multiplayer penalty) and `exe+0x2C6460` are asked before a host controller is made:
+  a controller refused in its constructor is removed later, and removing the last one closes the session (`exe+0x2C9BD0`).
+- Enemies outside the area where the session started are not in that table, so `NetEnemyManager` does not sync them. Needs its own design.

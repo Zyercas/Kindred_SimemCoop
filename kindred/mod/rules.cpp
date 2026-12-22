@@ -1,5 +1,7 @@
 #include "rules.h"
 
+#include <algorithm>
+
 namespace kindred::rules {
 
 namespace {
@@ -70,6 +72,52 @@ bool IsValidSaveExtension(const std::wstring& ext) {
         if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'))) return false;
     const std::wstring l = Lower(ext);
     return l != L"sl2" && l != L"co2";
+}
+
+int ClampGuests(int guests) {
+    return guests < 1 ? 1 : guests > 5 ? 5 : guests;
+}
+
+void RemoveDeparted(std::set<uint64_t>& guests, const std::set<uint64_t>& members) {
+    for (auto it = guests.begin(); it != guests.end();) {
+        if (members.count(*it)) ++it;
+        else it = guests.erase(it);
+    }
+}
+
+uint64_t NextGuest(const std::set<uint64_t>& members, const std::set<uint64_t>& accepted, uint64_t previous) {
+    uint64_t first = 0;
+    for (uint64_t member : members) {
+        if (accepted.count(member)) continue;
+        if (member > previous) return member;
+        if (!first) first = member;
+    }
+    return first;
+}
+
+bool SessionActivity::Ended(bool active, uint64_t now) {
+    if (active) {
+        seenActive = true;
+        idleDeadline = 0;
+    } else if (seenActive && !idleDeadline) {
+        idleDeadline = now + 3000;  // allow brief idle gaps during startup and controller changes
+    }
+    return idleDeadline && now >= idleDeadline;
+}
+
+bool PartyTogether(const protocol::Player& host, const std::vector<protocol::Player>& guests) {
+    auto known = [](const protocol::Player& p) { return p.settled && p.area != 0 && p.area != 0xFFFFFFFF; };
+    auto has = [](const protocol::Player& p, uint32_t area) {
+        return std::find(std::begin(p.active), std::end(p.active), area) != std::end(p.active);
+    };
+    if (!known(host)) return true;
+    std::set<uint32_t> areas{host.area};
+    for (const protocol::Player& g : guests) {
+        if (!known(g)) continue;
+        areas.insert(g.area);
+        if (!has(host, g.area) || !has(g, host.area)) return false;
+    }
+    return areas.size() <= 2;
 }
 
 unsigned long long ParseConnectLobby(const std::wstring& commandLine) {

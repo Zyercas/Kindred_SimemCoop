@@ -2,7 +2,7 @@
 
 A seamless co-op mod for **Dark Souls II: SotFS on PC (64-bit, game version 1.03)**, built from scratch.
 
-**Status: 0.3.0-test23.** Two players can play together through the game's own summon code (since test 11), across
+**Status: 0.3.0-test24.** Two players can play together through the game's own summon code (since test 11), across
 areas (since test 13). Test 16 removes the black fog (area events never see the session) and lets the guest use
 levers, doors, NPC talk and the bonfire prompt. See [PROGRESS.md](PROGRESS.md) for the full history.
 
@@ -49,14 +49,19 @@ With Steam running, start the game with `kindred_launcher.exe`. To play unmodded
 If the game closes and reopens through Steam with no `kindred.log` written, Steam restarted it without the mod.
 In that case, create `steam_appid.txt` containing `335300` in the Game folder.
 
-## Playing together (0.3.0-test23)
+## Playing together (0.3.0-test24)
 
-Both players need this same build, Dark Souls II 1.03 and the same Seeker of Fire files. Keys (changeable in
-`kindred.ini`): **F9** host, **F10** join, **F7** leave. Test tools: **F11** solo rules off/on (on by default; off brings the black fog
-back, test only), **F8** log marker.
-A normal beep means a step worked, an error beep that it didn't; `Game\kindred\kindred.log` says why.
+All players need this same build, Dark Souls II 1.03 and the same Seeker of Fire files. You can change
+the keys in `kindred.ini`. **F9** hosts, **F10** joins and **F7** leaves or cancels a pending search or invite.
+**F8** adds a log marker.
+When the last guest leaves, the game closes the session, so the host presses **F9** again before anyone rejoins.
+Messages appear in a small box near the top of the game window, for example why a join was refused. They can't be
+seen in exclusive fullscreen, so play in borderless or windowed mode. Every message is also in `Game\kindred\kindred.log`.
 
-**Password mode** (`[session] password` set, the same on both PCs):
+In either mode, the host can set `[session] max_guests` to 1–5 (default 3), for up to six players including
+the host. The game itself allows 3 guests; 4 or 5 raise its limit. **Only 2 players have been tested.**
+
+**Password mode** (`[session] password` set, the same on all PCs):
 1. Host: load your character, press **F9**.
 2. Guest: load your character, press **F10**. Kindred finds the host's lobby by the password, checks the Kindred
    version and the mod files, and joins. The host lets the guest in after a password check.
@@ -70,8 +75,22 @@ A normal beep means a step worked, an error beep that it didn't; `Game\kindred\k
 
 A `join =` line in `kindred.ini` is always used first, also in password mode.
 
-Still a guess in this build: the sign type (1) and two numbers in the host's summon data (0). Still to verify in
-game: the leave key (calls the game's own leave-session), invites, and the observer's `world:` line.
+Still a guess in this build: the sign type (1) and two numbers in the host's summon data (0).
+**Verify in game** with groups of three to six, leave and rejoin, automatic session cleanup, invites,
+the messages, the "too far apart" warning and the observer's `world:` line.
+
+## What the game can't do
+
+Stability comes first: what can't be made safe is blocked or warned about.
+
+| Limit | Why | Now |
+|---|---|---|
+| Players can't spread over the whole world | Each game loads only the areas around its own player, all in one small block of memory | Stay within two neighbouring areas, each loaded for the host and the guests. Kindred warns when the group is too far apart |
+| No travel during a session | Host crashes came right after travelling with guests present | Bonfire travel, homeward items and spells, and New Game+ are refused with a message. Leave, travel, then host again |
+| No story journeys during a session (memories, the ending, the primal bonfires) | They load another map, like travel | **Not blocked yet: please don't start one during a session.** Kindred warns when one starts |
+| The host may be refused co-op after many lost connections | The game keeps a penalty per character | Kindred says so. A Bone of Order clears it |
+| No more than 6 players | The game has 5 summon slots | The limit is 5 guests (3 unless you raise `max_guests`). Only 2 players have been tested |
+| Everyone needs the same files | Different enemy or item data can crash the game | Password mode refuses the join. Join-line mode warns |
 
 ## Build
 
@@ -95,7 +114,7 @@ cmake --build build -j
 ## Tests (not part of the mod)
 
 - Unit tests: `ctest --test-dir build -C Release`, or on Linux
-  `g++ -std=c++17 -Imod tests/test_rules.cpp mod/rules.cpp && ./a.out`
+  `for t in rules protocol progress; do g++ -std=c++17 -Imod tests/test_$t.cpp mod/$t.cpp && ./a.out; done`
 - End-to-end without the real game: run `build\e2e\kindred_launcher.exe`. It loads the mod into a stand-in
   `DarkSoulsII.exe` that writes a save and looks up the official servers. `build\e2e\fake_game_result.txt` should read:
 
@@ -106,6 +125,7 @@ cmake --build build -j
   getaddrinfo_localhost=0
   GetAddrInfoW_official=11001
   gethostbyname_official=null err=11001
+  notice=Co-op is off: this isn't Dark Souls II: Scholar of the First Sin 1.03.
   done=1
   ```
 

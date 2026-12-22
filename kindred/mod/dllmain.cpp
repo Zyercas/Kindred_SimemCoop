@@ -8,13 +8,16 @@
 #include "config.h"
 #include "crash.h"
 #include "events.h"
+#include "game.h"
 #include "heapwatch.h"
 #include "hooks.h"
 #include "log.h"
 #include "net_block.h"
+#include "notice.h"
 #include "observe.h"
 #include "save_redirect.h"
 #include "session.h"
+#include "travel.h"
 
 using namespace kindred;
 
@@ -45,11 +48,18 @@ DWORD WINAPI InitThread(LPVOID) {
                     L"Kindred Co-op", MB_ICONERROR | MB_OK | MB_TOPMOST);
         TerminateProcess(GetCurrentProcess(), 1);
     }
-    // Co-op sessions aren't a safety feature: if they can't be set up, the game still runs, without them.
-    if (!session::Install()) KLOG_INFO("co-op sessions unavailable this run");
-    if (!events::Install()) KLOG_INFO("event check logging unavailable this run");
-    if (!observe::Install()) KLOG_INFO("some observer hooks are unavailable this run");
-    heapwatch::Install();
+    if (game::IsSupportedBuild()) {
+        // The event, heapwatch and travel hooks also prevent known crashes, so no co-op without them.
+        const bool sessions = session::Install(), world = events::Install(), guard = heapwatch::Install(), noTravel = travel::Install();
+        if (!sessions || !world || !guard || !noTravel) {
+            session::Disable();
+            notice::Refused("Kindred couldn't set up co-op, so it's off for this run. Details are in kindred.log.");
+        }
+        if (!observe::Install()) KLOG_INFO("some observer hooks are unavailable this run");
+    } else {
+        KLOG_INFO("unsupported game build; skipping session, event, observer and heapwatch hooks");
+        notice::Refused("Co-op is off: this isn't Dark Souls II: Scholar of the First Sin 1.03.");
+    }
     if (!hooks::EnableAll()) {
         MessageBoxW(nullptr, L"Kindred could not enable its hooks, so the game was closed.\n\nDetails are in Game\\kindred\\kindred.log.",
                     L"Kindred Co-op", MB_ICONERROR | MB_OK | MB_TOPMOST);

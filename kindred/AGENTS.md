@@ -26,12 +26,16 @@ mod/net_block.*         DNS block for *.fromsoftware-game.net                   
 mod/session.*           F9/F10/leave, join line, password lobbies + proof, invites, offline-flag fix, diagnostics
 mod/steam.*             Steam calls through the game's steam_api64.dll accessors (slot numbers from the SDK)
 mod/compat.*            Mod Engine override fingerprint, blockNetworkAccess, DS2 Seamless Co-op detection
+mod/notice.*            messages to the player: click-through window on its own thread, no game code
+mod/protocol.*          Kindred's messages on channel 7 (pure): Hello, Welcome, State, Rest
+mod/progress.*          crash-safe progress log format (pure); only in the tests until the game side is known
 mod/events.*            world rules: area event checks (no black fog), guest visitor checks
-mod/observe.*           send-home / phantom-return / event-flag hooks, "world:" line
+mod/travel.*            refuses journeys (loading screens) during a session
+mod/observe.*           send-home / event-flag / prompt hooks, "world:" line
 mod/crash.*             minidump on a crash (chained to the game's handler)
-mod/heapwatch.*         test 20: scans the area heaps for the bit-16 corruption, repairs it, watchpoints the writer
+mod/heapwatch.*         crash guards: fix for the bit-16 stray write (its writer: exe+0x517E70), update-list guard, heap scan
 mod/game.*              every address in DarkSoulsII.exe 1.03 and the build check
-mod/rules.*             pure helpers (no windows.h), unit-tested in tests/test_rules.cpp
+mod/rules.*             pure helpers (no windows.h); each pure file has its tests in tests/test_<name>.cpp
 docs/re-map.md          what is known about the exe, with the evidence (test logs)
 re-tools/               Python scripts for static analysis (needs your own DarkSoulsII.exe)
 ```
@@ -44,7 +48,7 @@ re-tools/               Python scripts for static analysis (needs your own DarkS
 - Hook detours always call the original and don't change arguments or results, unless that is the feature's
   documented job (the event-check experiment). Detours on unknown signatures only record; logging happens later.
 - Game state and Steam are touched on the game thread (the `SteamAPI_RunCallbacks` hook in `session.cpp`).
-- Steam P2P: Kindred's own messages use channel 7. Never call `CloseP2PSessionWithUser` (it cuts the game's own link).
+- Steam P2P: Kindred's own messages use channel 7, and none may be 16 bytes long (the password proof). Never call `CloseP2PSessionWithUser` (it cuts the game's own link).
 - Anything read from a lobby or a peer is bounded and checked before use.
 
 ## Build and test
@@ -52,7 +56,7 @@ re-tools/               Python scripts for static analysis (needs your own DarkS
 ```
 cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake -DCMAKE_BUILD_TYPE=Release   # or: cmake -B build -A x64
 cmake --build build -j
-g++ -std=c++17 -Imod tests/test_rules.cpp mod/rules.cpp && ./a.out                             # unit tests, any OS
+for t in rules protocol progress; do g++ -std=c++17 -Imod tests/test_$t.cpp mod/$t.cpp && ./a.out; done  # unit tests
 ```
 
 A change is done when it builds with no warnings and the unit tests pass. Things only the game can confirm are
